@@ -21,6 +21,23 @@ from typing import Iterator
 # Requires a dash or dot suffix with digits: task, task. Bare P0/P2 never match.
 TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+# USD per million tokens: (input, output, cache read, cache write 5m). Source: the official pricing page
+# https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-13. Re-read before trusting later.
+# Longest model id prefix wins. Transcripts do not say 5m or 1h cache writes: 5m is used (lower bound).
+# claude-haiku-5-5 is tiered by prompt size on the page; the up-to-100k tier is used (lower bound).
+PRICES: dict[str, tuple[float, float, float, float]] = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
+    "claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
+    "claude-fable-5": (10.0, 50.0, 1.0, 12.5),
+    "claude-opus-5-5": (4.0, 20.0, 0.20, 5.0),
+    "claude-opus-5": (5.0, 25.0, 0.50, 6.25),
+    "claude-opus-4": (5.0, 25.0, 0.50, 6.25),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
+    "claude-sonnet-5": (2.0, 10.0, 0.20, 2.5),
+    "claude-sonnet-4": (3.0, 15.0, 0.30, 3.75),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10, 1.25),
+}
 DEFAULT_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
 
 
@@ -237,6 +254,31 @@ def cost_session(path: Path) -> dict[str, dict[str, dict[str, int]]]:
     return out
 
 
+def price_of(model: str) -> tuple[float, float, float, float] | None:
+    best = [k for k in PRICES if model.startswith(k)]
+    return PRICES[max(best, key=len)] if best else None
+
+
+def dollars(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, object]:
+    """role -> USD, plus ALL. Models with no price row are listed, never guessed."""
+    out: dict[str, float] = {}
+    unpriced: set[str] = set()
+    for role, models in c.items():
+        for model, t in models.items():
+            pr = price_of(model)
+            if pr is None:
+                if sum(t.values()):
+                    unpriced.add(model)
+                continue
+            usd = (t["input_tokens"] * pr[0] + t["output_tokens"] * pr[1]
+                   + t["cache_read_input_tokens"] * pr[2] + t["cache_creation_input_tokens"] * pr[3]) / 1_000_000
+            out[role] = out.get(role, 0.0) + usd
+    out["ALL"] = sum(out.values())
+    return {"usd_by_role": {k: round(v, 2) for k, v in sorted(out.items())},
+            "unpriced_models": sorted(unpriced),
+            "note": "lower bound: cache writes priced at 5m rate; haiku-5-5 at the up-to-100k tier"}
+
+
 def cache_read_shares(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, float]:
     """cache_read / (input + output + cache_read + cache_creation), per role and ALL."""
     sums: dict[str, dict[str, int]] = {"ALL": blank()}
@@ -367,7 +409,8 @@ def main(argv: list[str]) -> int:
             per_session[sess.session_id] = {"tokens": c, "cache_read_share": cache_read_shares(c)}
             merge_cost(total, c)
         emit({"window_days": None if a.all else a.days, "per_session": per_session,
-              "total_tokens": total, "total_cache_read_share": cache_read_shares(total)}, a.out)
+              "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
+              "total_dollars": dollars(total)}, a.out)
     elif a.command == "by-day":
         emit({"days": by_day(a.root, a.days)}, a.out)
     else:

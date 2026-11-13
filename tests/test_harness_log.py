@@ -118,3 +118,16 @@ def test_by_day_counts(tmp_path: Path) -> None:
     assert d["2026-11-12"]["subagents"]["messages"] == 0
     assert len(d) == 7
     assert len(h.by_day(tmp_path, 1, today="2026-11-13")) == 1
+
+
+def test_dollars_hand_computed_and_unpriced_listed() -> None:
+    one = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+           "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 1_000_000}
+    d = h.dollars({"main": {"claude-opus-5": dict(one), "claude-mystery-9": dict(one)}})
+    assert d["usd_by_role"] == {"ALL": 36.75, "main": 36.75}  # 5 + 25 + 0.5 + 6.25
+    assert d["unpriced_models"] == ["claude-mystery-9"]
+
+
+def test_longest_prefix_wins() -> None:
+    assert h.price_of("claude-opus-5-5") == (4.0, 20.0, 0.20, 5.0)
+    assert h.price_of("claude-opus-5") == (5.0, 25.0, 0.50, 6.25)
