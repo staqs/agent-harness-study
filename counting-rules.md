@@ -7,7 +7,7 @@ Rule zero: write the rule, then count. A rule changed after counting starts is l
 - **Fix round.** One extra commit batch on a PR after review or a gate failure.
 - **Hallucination event.** A fact used in a brief or plan that failed re-verification against the code or board. Record the cause. Often overlaps with wasted dispatch (a). Count both fields.
 - **Repeated correction.** The operator corrects something that an earlier operator correction already covered, in the same or another session. The pair is recorded with both dates.
-- **Compaction.** A context summary event in a session transcript. The script author must first prove the detector on a transcript with a known compaction (positive control), and on one without (negative control).
+- **Compaction.** One `compact_boundary` system line plus its following `isCompactSummary` user line equals ONE event (they alternate strictly; count boundaries, join the next summary). A context summary event in a session transcript. The script author must first prove the detector on a transcript with a known compaction (positive control), and on one without (negative control).
 - **Defect after merge.** A later board line or PR that names this task's PR as the cause.
 
 ## Who counts

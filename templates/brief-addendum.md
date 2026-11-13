@@ -1,7 +1,7 @@
 # Brief addendum
 
 How to fill: paste the six lines below at the end of every builder or planner brief. Do not reword them. Change a line only if the task makes it false, and say why.
-When to delete: never. This text is not randomized. It goes in every brief.
+When to delete: lines 1, 2, 3 and 6 never. They are not randomized. Lines 4 and 5 (report cap, planner short reply) are optional experiment arms: apply them only as the coin-flip log says.
 
 ---
 1. Test constraints: run one test run at a time. Do not start a second run while one is open.

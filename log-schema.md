@@ -21,3 +21,9 @@ One record per board task. Filled by a script from files, never from memory. A f
 
 Tokens: also store the spread (min, median, max) across tasks of the same risk class, not only the mean.
 Privacy: the log holds ids, counts and dates only. No transcript text, tokens, URLs, tenant or person data.
+
+## Changes from the first script run (2026-11-13)
+- Subagent tokens come from `<session>/subagents/agent-*.jsonl` (isSidechain true). The main file has none. Keep them separate from main-session tokens.
+- Count tokens and Agent calls once per `message.id`. About 48% of assistant lines are repeats with identical usage.
+- Token fields are four numbers per model: input, output, cache read, cache creation. Cache read is the largest by far; report it separately and never add it to output.
+- Task id regex must not match bare priority labels (P0, P2). Require a dotted or dashed suffix (for example `task`).
