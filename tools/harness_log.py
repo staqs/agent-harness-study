@@ -18,7 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
-TASK_RE = re.compile(r"P\d+(?:-\d+(?:\.\d+)*)?")
+# Requires a dash or dot suffix with digits: task, task. Bare P0/P2 never match.
+TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 DEFAULT_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
 
@@ -163,6 +164,122 @@ def scan_session(path: Path) -> Session:
     return s
 
 
+def family(model: str) -> str:
+    for f in ("opus", "sonnet", "haiku"):
+        if f in model:
+            return f
+    return "other"
+
+
+def role_name(is_sub: bool, model: str) -> str:
+    return f"sub_{family(model)}" if is_sub else "main"
+
+
+def blank() -> dict[str, int]:
+    return {k: 0 for k in TOKEN_KEYS}
+
+
+@dataclass
+class Msg:
+    model: str
+    ts: str
+    usage: dict[str, int]
+    agent_ids: set[str]
+
+
+def messages_of(rows: list[dict[str, object]]) -> dict[str, Msg]:
+    """One Msg per message.id (first timestamp kept; usage from the last line)."""
+    out: dict[str, Msg] = {}
+    for r in rows:
+        if r.get("type") != "assistant":
+            continue
+        m = as_dict(r.get("message"))
+        mid = as_str(m.get("id")) or as_str(r.get("uuid"))
+        u = as_dict(m.get("usage"))
+        ids = {as_str(as_dict(b).get("id")) for b in as_list(m.get("content"))
+               if as_dict(b).get("type") == "tool_use" and as_dict(b).get("name") == "Agent"}
+        prev = out.get(mid)
+        out[mid] = Msg(as_str(m.get("model")) or "unknown", prev.ts if prev else as_str(r.get("timestamp")),
+                       {k: as_int(u.get(k)) for k in TOKEN_KEYS}, ids | (prev.agent_ids if prev else set()))
+    return out
+
+
+def compaction_stamps(rows: list[dict[str, object]]) -> list[str]:
+    """Timestamp of each deduplicated compaction event (same rule as count_compactions)."""
+    out: list[str] = []
+    open_event = False
+    for r in rows:
+        if is_boundary(r):
+            out.append(as_str(r.get("timestamp")))
+            open_event = True
+        elif is_summary(r):
+            if open_event:
+                open_event = False
+            else:
+                out.append(as_str(r.get("timestamp")))
+    return out
+
+
+def files_of(path: Path) -> list[tuple[bool, Path]]:
+    sub_dir = path.with_suffix("") / "subagents"
+    subs = sorted(sub_dir.glob("agent-*.jsonl")) if sub_dir.is_dir() else []
+    return [(False, path)] + [(True, sp) for sp in subs]
+
+
+def cost_session(path: Path) -> dict[str, dict[str, dict[str, int]]]:
+    """role -> model -> four token numbers, once per message.id."""
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    for is_sub, fp in files_of(path):
+        for m in messages_of(list(read_lines(fp))).values():
+            slot = out.setdefault(role_name(is_sub, m.model), {}).setdefault(m.model, blank())
+            for k in TOKEN_KEYS:
+                slot[k] += m.usage[k]
+    return out
+
+
+def cache_read_shares(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, float]:
+    """cache_read / (input + output + cache_read + cache_creation), per role and ALL."""
+    sums: dict[str, dict[str, int]] = {"ALL": blank()}
+    for role, models in c.items():
+        slot = sums.setdefault(role, blank())
+        for t in models.values():
+            for k in TOKEN_KEYS:
+                slot[k] += t[k]
+                sums["ALL"][k] += t[k]
+    return {r: (t["cache_read_input_tokens"] / sum(t.values()) if sum(t.values()) else 0.0)
+            for r, t in sums.items()}
+
+
+def merge_cost(into: dict[str, dict[str, dict[str, int]]], src: dict[str, dict[str, dict[str, int]]]) -> None:
+    for role, models in src.items():
+        merge(into.setdefault(role, {}), models)
+
+
+def by_day(root: Path, days: int, today: str | None = None) -> dict[str, dict[str, dict[str, int]]]:
+    """Per UTC day: main and subagents -> messages, agent_calls, compactions, four token numbers."""
+    end = datetime.strptime(today, "%Y-%m-%d") if today else datetime.now(timezone.utc).replace(tzinfo=None)
+    keys = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days - 1, -1, -1)]
+    out = {k: {side: {"messages": 0, "agent_calls": 0, "compactions": 0, **blank()}
+               for side in ("main", "subagents")} for k in keys}
+    for p in session_files(root):
+        for is_sub, fp in files_of(p):
+            side = "subagents" if is_sub else "main"
+            rows = list(read_lines(fp))
+            for m in messages_of(rows).values():
+                slot = out.get(m.ts[:10], {}).get(side)
+                if slot is None:
+                    continue
+                slot["messages"] += 1
+                slot["agent_calls"] += len(m.agent_ids)
+                for k in TOKEN_KEYS:
+                    slot[k] += m.usage[k]
+            for ts in compaction_stamps(rows):
+                slot = out.get(ts[:10], {}).get(side)
+                if slot is not None:
+                    slot["compactions"] += 1
+    return out
+
+
 def session_files(root: Path) -> list[Path]:
     return sorted(root.glob("*.jsonl"))
 
@@ -214,7 +331,7 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day"])
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--out")
     ap.add_argument("--days", type=int, default=7, help="sessions: last-activity window")
@@ -242,6 +359,17 @@ def main(argv: list[str]) -> int:
                         "dedupe_rule": "boundary opens event; next summary joins it; lone summary is its own event"}
         data["per_session"] = per
         emit(data, a.out)
+    elif a.command == "cost":
+        per_session: dict[str, object] = {}
+        total: dict[str, dict[str, dict[str, int]]] = {}
+        for sess in select(a.root, None if a.all else a.days):
+            c = cost_session(a.root / sess.path)
+            per_session[sess.session_id] = {"tokens": c, "cache_read_share": cache_read_shares(c)}
+            merge_cost(total, c)
+        emit({"window_days": None if a.all else a.days, "per_session": per_session,
+              "total_tokens": total, "total_cache_read_share": cache_read_shares(total)}, a.out)
+    elif a.command == "by-day":
+        emit({"days": by_day(a.root, a.days)}, a.out)
     else:
         tm = map_tasks(a.root)
         emit({"distinct_task_ids": len(tm),

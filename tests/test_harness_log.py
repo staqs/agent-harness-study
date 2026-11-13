@@ -41,4 +41,80 @@ def test_tokens_deduped_by_message_id(tmp_path: Path) -> None:
 def test_task_map_skips_meta_and_tool_results(tmp_path: Path) -> None:
     (tmp_path / "sess1.jsonl").write_text((FX / "session_tokens.jsonl").read_text())
     tm = h.map_tasks(tmp_path)
-    assert tm == {"task": {"sess1": 2}, "P9": {"sess1": 1}}
+    assert tm == {"task": {"sess1": 2}}
+
+
+def test_task_regex_requires_dash_or_dot_suffix() -> None:
+    good = {"see task now": "task", "task,": "task", "(task).": "task", "task": "task"}
+    for text, want in good.items():
+        assert h.TASK_RE.findall(text) == [want], text
+    for bad in ["P0", "P2 and P3", "priority P0.", "P2-x", "Xtask", "P2-"]:
+        assert h.TASK_RE.findall(bad) == [], bad
+
+
+def _line(mid: str, model: str, ts: str, usage: tuple[int, int, int, int], agent: str = "") -> str:
+    import json
+    i, o, cr, cc = usage
+    content = [{"type": "tool_use", "id": "t-" + mid, "name": "Agent"}] if agent else []
+    return json.dumps({"type": "assistant", "uuid": "u" + ts, "timestamp": ts, "message": {
+        "id": mid, "model": model, "content": content,
+        "usage": {"input_tokens": i, "output_tokens": o, "cache_read_input_tokens": cr,
+                  "cache_creation_input_tokens": cc}}})
+
+
+def _make_session(root: Path) -> None:
+    import json
+    main = [
+        _line("m1", "claude-opus-5", "2026-11-12T10:00:00Z", (1, 2, 30, 4), agent="y"),
+        _line("m1", "claude-opus-5", "2026-11-12T10:00:01Z", (1, 2, 30, 4), agent="y"),
+        _line("m2", "claude-sonnet-5-5", "2026-11-13T10:00:00Z", (10, 20, 300, 40)),
+        json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-11-13T11:00:00Z"}),
+        json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-11-13T11:00:01Z"}),
+    ]
+    (root / "s1.jsonl").write_text("\n".join(main) + "\n")
+    sub = root / "s1" / "subagents"
+    sub.mkdir(parents=True)
+    (sub / "agent-a.jsonl").write_text(
+        _line("x1", "claude-sonnet-5", "2026-11-13T12:00:00Z", (100, 200, 3000, 400)) + "\n"
+        + _line("x1", "claude-sonnet-5", "2026-11-13T12:00:01Z", (100, 200, 3000, 400)) + "\n")
+    (sub / "agent-b.jsonl").write_text(
+        _line("x2", "claude-haiku-4-5-20251001", "2026-11-13T12:05:00Z", (5, 6, 7, 8)) + "\n")
+
+
+def test_family_and_roles() -> None:
+    assert h.family("claude-opus-4-8") == "opus"
+    assert h.family("claude-haiku-4-5-20251001") == "haiku"
+    assert h.family("claude-sonnet-5-5") == "sonnet"
+    assert h.family("<synthetic>") == "other"
+    assert h.role_name(False, "claude-opus-5") == "main"
+    assert h.role_name(True, "claude-sonnet-5") == "sub_sonnet"
+    assert h.role_name(True, "weird") == "sub_other"
+
+
+def test_cost_four_numbers_once_per_message(tmp_path: Path) -> None:
+    _make_session(tmp_path)
+    c = h.cost_session(tmp_path / "s1.jsonl")
+    keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    assert c["main"]["claude-opus-5"] == dict(zip(keys, (1, 2, 30, 4)))
+    assert c["main"]["claude-sonnet-5-5"]["cache_read_input_tokens"] == 300
+    assert c["sub_sonnet"]["claude-sonnet-5"] == dict(zip(keys, (100, 200, 3000, 400)))
+    assert c["sub_haiku"]["claude-haiku-4-5-20251001"]["output_tokens"] == 6
+    shares = h.cache_read_shares(c)
+    assert shares["sub_sonnet"] == 3000 / 3700
+    assert shares["main"] == 330 / (37 + 370)
+    assert shares["ALL"] == (330 + 3000 + 7) / (37 + 370 + 3700 + 26)
+
+
+def test_by_day_counts(tmp_path: Path) -> None:
+    _make_session(tmp_path)
+    d = h.by_day(tmp_path, 7, today="2026-11-13")
+    assert d["2026-11-12"]["main"]["messages"] == 1
+    assert d["2026-11-12"]["main"]["agent_calls"] == 1
+    assert d["2026-11-13"]["main"]["messages"] == 1
+    assert d["2026-11-13"]["main"]["compactions"] == 1
+    assert d["2026-11-13"]["main"]["cache_read_input_tokens"] == 300
+    assert d["2026-11-13"]["subagents"]["messages"] == 2
+    assert d["2026-11-13"]["subagents"]["cache_read_input_tokens"] == 3007
+    assert d["2026-11-12"]["subagents"]["messages"] == 0
+    assert len(d) == 7
+    assert len(h.by_day(tmp_path, 1, today="2026-11-13")) == 1
