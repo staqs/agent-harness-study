@@ -44,6 +44,13 @@ Fix to design: every lesson gets a `form` field (note, skill, gate, test). A les
 
 ## Metrics (script-readable where possible)
 1. Wasted dispatches. 2. Repeated corrections (same lesson twice). 3. Fix rounds per PR. 4. Compactions per day. 5. Session-start `/context` size. 6. Defects found after merge (guard against harm). 7. Share of repeated corrections promoted to a skill, gate or test (procedural memory).
+8. Tokens and dollars per task, split by role (coordinator, planner, builder, reviewer). Without this, no step can be said to save tokens. Read from transcripts by script.
+9. Hallucination events: a fact used in a brief or plan that failed re-verification against the code (example: the stale task plan). Record the cause and the wasted dispatch it led to.
+
+## Scaffold comparison (operator, 2026-11-13; HAL Online Mind2Web, hal.cs.princeton.edu/online_mind2web)
+On that leaderboard the scaffold changes cost far more than the model does. Claude Sonnet 4: Browser-Use 40.00% at $1577 versus SeeAct 36.67% at $246 (about 6.4x the cost for 3.3 points). GPT-5 Medium: Browser-Use 32.00% at $736 versus SeeAct 42.33% at $171. The page says costs are overstated (up to 2x for affected rows), ignore caching, and use older models, and it does not explain the cause. The operator's reading, as a hypothesis not a finding: cost comes from how the agent handles context and from unverified facts. This experiment tests that for code work.
+HAL also has a reliability page (hal.cs.princeton.edu/reliability; paper arXiv 2602.16666, "Towards a Science of AI Agent Reliability"). Its dimensions: consistency (same task, repeated runs), predictability (does stated confidence match outcome), robustness (rephrased prompts, tool faults), safety. Findings, paraphrased from the page and not re-checked: reliability improves only slightly while accuracy climbs; outcome and resource (token, cost) consistency are low; calibration improved but discrimination did not; prompt rephrasing is the main weakness. Use: our metric 8 should also record the spread of tokens across tasks of the same size, not only the mean, because run-to-run cost variance is itself a reported problem. The page never mentions hallucination.
+Design change: compare scaffolds, not only models. Variables: brief size, plan size, report cap, state file on or off. Keep the model fixed per comparison.
 
 ## Threats to state
 One operator, one codebase. The agent under test also fills the log (reduced by the script; operator corrections are the external signal). Counting needs judgement (operator samples). Treatment changes behaviour and cannot be hidden. Model versions change. Small n.

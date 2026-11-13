@@ -1,0 +1,23 @@
+# Counting rules (draft v0, 2026-11-13; operator reviews BEFORE any counting)
+
+Rule zero: write the rule, then count. A rule changed after counting starts is logged with the date and the reason, and earlier counts are redone.
+
+## Definitions
+- **Wasted dispatch.** An agent run whose output is thrown away or redone, for one of these causes: (a) the brief or plan was wrong against the code at dispatch time (example: task, builder ran on a stale plan); (b) the agent stopped with zero tool calls or declined (example: the two multi-repo briefs of 2026-09-27); (c) the work had to be redone because a gate or review found the whole approach wrong. A dispatch that needed small fix rounds is NOT wasted; those are counted as fix rounds.
+- **Fix round.** One extra commit batch on a PR after review or a gate failure.
+- **Hallucination event.** A fact used in a brief or plan that failed re-verification against the code or board. Record the cause. Often overlaps with wasted dispatch (a). Count both fields.
+- **Repeated correction.** The operator corrects something that an earlier operator correction already covered, in the same or another session. The pair is recorded with both dates.
+- **Compaction.** A context summary event in a session transcript. The script author must first prove the detector on a transcript with a known compaction (positive control), and on one without (negative control).
+- **Defect after merge.** A later board line or PR that names this task's PR as the cause.
+
+## Who counts
+Script fields are read from transcripts (`~/.claude/projects/.../*.jsonl`), git and PR history, and board notes. MANUAL fields are filled by the coordinator with an evidence line (file, commit, or message date). The operator samples at least 10 percent of manual counts, and 100 percent of the first 10 tasks.
+
+## Arms (for later; nothing randomized yet)
+Optional steps only: state file, failure notes, short-reply rule. LOW and MEDIUM tasks only, by coin flip per task, recorded before the task starts. Never randomized: gates, Opus review of HIGH work, no deploy without consent, plan check before dispatch.
+
+## Stop rule
+Stop an optional step if harm shows in the first 10 tasks of that arm: more wasted dispatches, or any defect after merge traced to the step.
+
+## Baseline
+Counted from files for tasks closed before the start date. Task starts on or after the start date are logged live. task (build, review, merge) and task (plan) on 2026-11-13 are the first two records; they are logged from this session's transcript, not memory.
