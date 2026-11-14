@@ -471,10 +471,60 @@ def earlier_mentions(root: Path, task: str, before: str) -> tuple[int, str]:
     return n, first
 
 
+BRANCH_MARKERS = ("git worktree add", "git checkout -b", "git switch -c", "wt.sh", "just worktree-up")
+
+
+def evidence_kind(name: str, inp: dict[str, object]) -> str:
+    """Kind of work-start evidence one tool call is, or "" if it is none."""
+    if name == "Agent":
+        if as_str(inp.get("model")) == "sonnet" or as_str(inp.get("subagent_type")) == "worktree-builder":
+            return "builder dispatch"
+        return ""
+    if name == "Bash":
+        cmd = as_str(inp.get("command"))
+        if "harness_log.py flip" in cmd:
+            return ""
+        if any(m in cmd for m in BRANCH_MARKERS):
+            return "worktree or branch"
+        if "gh pr create" in cmd:
+            return "pr create"
+    return ""
+
+
+def work_started_evidence(root: Path, task: str, before: str) -> list[tuple[str, str]]:
+    """(kind, timestamp) of tool calls before `before` that show work on `task` started: a builder dispatch, a worktree or
+    branch creation, or a `gh pr create`, each naming the id exactly. Main, subagent and workflow files; one entry per
+    tool_use id. Kinds and times only, never record text."""
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for p in session_files(root):
+        for _, fp in files_of(p):
+            for r in read_lines(fp):
+                ts = as_str(r.get("timestamp"))
+                if r.get("type") != "assistant" or not ts or ts >= before:
+                    continue
+                for b in as_list(as_dict(r.get("message")).get("content")):
+                    bd = as_dict(b)
+                    if bd.get("type") != "tool_use":
+                        continue
+                    tid = as_str(bd.get("id"))
+                    if tid in seen:
+                        continue
+                    inp = as_dict(bd.get("input"))
+                    kind = evidence_kind(as_str(bd.get("name")), inp)
+                    if kind and task in TASK_RE.findall(json.dumps(inp)):
+                        if tid:
+                            seen.add(tid)
+                        out.append((kind, ts))
+    return sorted(out, key=lambda e: e[1])
+
+
 def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str,
-         root: Path | None = None, allow_earlier: str | None = None) -> dict[str, object]:
+         root: Path | None = None, allow_earlier: str | None = None,
+         strict_mentions: bool = False) -> dict[str, object]:
     """Record one coin flip per task BEFORE the task starts. HIGH risk never flips. One flip per task.
-    With `root`, a task id already named in earlier transcript records is refused unless allow_earlier gives a reason."""
+    With `root`, a task id with earlier evidence that work started (builder dispatch, worktree or branch creation, pr create)
+    is refused unless allow_earlier gives a reason. strict_mentions counts any earlier mention instead (the old rule)."""
     risk = risk.upper()
     if risk not in ("LOW", "MEDIUM", "HIGH"):
         raise SystemExit(f"risk must be LOW, MEDIUM or HIGH, got {risk}")
@@ -485,11 +535,19 @@ def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str,
         raise SystemExit(f"{task} already flipped; one flip per task")
     earlier = 0
     if root is not None:
-        earlier, first = earlier_mentions(root, task, now)
-        if earlier and not allow_earlier:
-            raise SystemExit(f"{task} is named in {earlier} transcript record(s) before this flip (first at {first}); "
-                             f"the flip would not be a clean pre-registration. Rerun with --allow-earlier \"<reason>\" "
-                             f"to record it anyway.")
+        if strict_mentions:
+            earlier, first = earlier_mentions(root, task, now)
+            if earlier and not allow_earlier:
+                raise SystemExit(f"{task} is named in {earlier} transcript record(s) before this flip (first at {first}); "
+                                 f"the flip would not be a clean pre-registration. Rerun with --allow-earlier \"<reason>\" "
+                                 f"to record it anyway.")
+        else:
+            found = work_started_evidence(root, task, now)
+            earlier = len(found)
+            if earlier and not allow_earlier:
+                raise SystemExit(f"{task} has {earlier} record(s) showing work started before this flip (first: {found[0][0]} "
+                                 f"at {found[0][1]}); the flip would not be a clean pre-registration. Rerun with "
+                                 f"--allow-earlier \"<reason>\" to record it anyway.")
     rec: dict[str, object] = {"task_id": task, "risk_class": risk, "arm": rng.choice(["optional_steps_on", "optional_steps_off"]),
                               "flipped_at": now}
     if earlier and allow_earlier:
@@ -798,6 +856,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--commit", action="store_true", help="assign-day: append the record (default is a dry run)")
     ap.add_argument("--init-seed", action="store_true", help="assign-day: create the seed record if missing (needs --commit)")
     ap.add_argument("--allow-earlier", help="flip: record the flip even if the task id was named earlier; give the reason")
+    ap.add_argument("--strict-mentions", action="store_true", help="flip: count ANY earlier transcript mention, not only evidence that work started")
     ap.add_argument("--task")
     ap.add_argument("--risk")
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
@@ -854,7 +913,7 @@ def main(argv: list[str]) -> int:
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")
         emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                  a.root, a.allow_earlier), None)
+                  a.root, a.allow_earlier, a.strict_mentions), None)
     elif a.command == "assign-day":
         now_utc = datetime.now(timezone.utc)
         emit(assign_day(a.arms, a.date or now_utc.strftime("%Y-%m-%d"), now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
