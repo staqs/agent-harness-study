@@ -491,12 +491,14 @@ def logical_lines(cmd: str) -> list[str]:
 
 
 def id_forms_re(task: str) -> re.Pattern[str]:
-    """The id as written, with dots as dashes, with dots and dashes removed, or phase plus item number (lowercase), not followed by more id digits."""
+    """The id as written, with dots as dashes, or with dots and dashes removed (lowercase), not followed by more id digits.
+    The short flat form (phase plus item number: p2581 for task) is looser, so it must be followed by a branch word."""
     t = task.lower()
-    forms = {t, t.replace(".", "-"), t.replace(".", "").replace("-", ""),
-             re.split(r"[-.]", t)[0] + re.split(r"[-.]", t)[-1]}   # p2581 for task: phase plus item number
+    forms = {t, t.replace(".", "-"), t.replace(".", "").replace("-", "")}
     alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
-    return re.compile(rf"(?<![a-z0-9])(?:{alt})(?!\d)(?!\.\d)(?!-\d)")
+    parts = re.split(r"[-.]", t)
+    short = re.escape(parts[0] + parts[-1])
+    return re.compile(rf"(?<![a-z0-9])(?:(?:{alt})(?!\d)(?!\.\d)(?!-\d)|{short}(?=[a-z]))")
 
 
 def bash_kind(cmd: str, task: str) -> str:

@@ -496,3 +496,8 @@ def test_evidence_flat_branch_forms_match_without_prefix_collisions(tmp_path: Pa
     assert _found(tmp_path / "y", "Bash", {"command": "git checkout -b p3216x"}, "task") == []
     assert _found(tmp_path / "z", "Bash", {"command": "git checkout -b p3-2-160"}, "task") == []
     assert _found(tmp_path / "w", "Bash", {"command": "git checkout -b p3216"}, "task") == []
+
+
+def test_evidence_short_flat_form_needs_a_branch_word(tmp_path: Path) -> None:
+    c = "product=$PWD/../p316.json git push\ngh pr create --body-file p316-pr.md --title x"
+    assert _found(tmp_path, "Bash", {"command": c}, "task") == []
