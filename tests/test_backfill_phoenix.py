@@ -183,7 +183,7 @@ def test_growing_file_each_span_sent_once(tmp_path: Path) -> None:
 
 
 def test_streaming_message_waits_for_settle(tmp_path: Path) -> None:
-    fp = grown_plan(tmp_path, 7)  # msg_A still streaming: its last line is the last record
+    fp = grown_plan(tmp_path, 9)  # msg_A still streaming: its last line is the last record
     just_after = b.to_ns("2026-11-01T10:00:04.000Z")
     out, prog = b.select(fp, b.Progress(), just_after, 30 * 10**9)
     assert [s.key for s in out] == ["root"] and prog.msgs == 0
