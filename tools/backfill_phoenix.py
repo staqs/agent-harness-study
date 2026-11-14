@@ -103,6 +103,7 @@ MASKS: list[tuple[str, re.Pattern[str]]] = [
     ("sk", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}")),
     ("stripe", re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}")),
     ("cfat", re.compile(r"\bcfat_[A-Za-z0-9_\-]{8,}")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}\b")),
     ("resend", re.compile(r"\bre_[A-Za-z0-9_]{16,}")),
     ("github", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}")),
 ]
@@ -121,6 +122,9 @@ class Stats:
     images_bytes: int = 0
     images_bad: int = 0
     largest_cut: int = 0
+    shortened: int = 0
+    midturn: int = 0  # operator messages sent while the model was working (queued_command prompt), emitted as turns
+    notices: int = 0  # background agent results (queued_command task-notification)
     attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
 
@@ -186,7 +190,58 @@ def clip(cfg: Cfg, stats: Stats, text: str, where: str = "") -> Txt:
     return Txt(text, orig)
 
 
+def clip_short(cfg: Cfg, stats: Stats, text: str, where: str) -> Txt:
+    """System-injected text: one short line in the span; the rest goes to a file, so nothing is lost."""
+    orig = len(text)
+    if cfg.mask and text:
+        text = mask_text(text, stats)
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    line = first[:SHORT_LINE]
+    if len(text) <= len(line):
+        return Txt(text, orig)
+    path = cfg.text_dir / f"{where}.txt"
+    saved = False
+    if cfg.write_images:
+        try:
+            for d in (cfg.text_dir, path.parent):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                d.chmod(0o700)
+            data = text.encode("utf-8")
+            if not (path.is_file() and path.stat().st_size == len(data)):
+                path.write_bytes(data)
+            saved = True
+        except OSError:
+            saved = False
+    stats.shortened += 1
+    return Txt(f"{line}…[+{len(text) - len(line)} chars, full text in {path}]" if saved or not cfg.write_images
+               else f"{line}…[+{len(text) - len(line)} chars, full text not saved]", orig)
+
+
 # ---------------------------------------------------------------- parsing
+
+
+# Attachment classes (coordinator, 2026-11-14). Conversation: queued_command. System: injected by Claude
+# Code. Tool/hook: stays with its tool or turn. Anything not listed is treated as system and counted.
+SYSTEM_TYPES = {
+    "environment", "session_context", "date", "date_change", "model", "prompt_snapshot", "instructions",
+    "skill_listing", "invoked_skills", "nested_memory", "sandbox_instructions", "mcp_instructions_delta",
+    "deferred_tools_delta", "deferred_tools_record", "agent_listing_delta", "total_tokens_reminder",
+    "task_reminder", "silent_turn_reminder", "task_status", "credential_org", "remote_session_change",
+    "compact_file_reference", "thinking_drop", "thinking_stripped", "auto_mode", "command_permissions",
+    "plan_mode", "ultra_effort_enter", "session_cron_carry", "directory", "dynamic_skill",
+    "read_truncation_notice",
+}
+TOOL_HOOK_TYPES = {"file", "edited_text_file", "hook_success", "hook_additional_context", "hook_system_message",
+                   "hook_non_blocking_error", "async_hook_response"}
+SHORT_LINE = 200
+
+
+def attachment_class(t: str) -> str:
+    if t == "queued_command":
+        return "conversation"
+    if t in TOOL_HOOK_TYPES:
+        return "tool_hook"
+    return "system_injected" if t in SYSTEM_TYPES else "system_injected(unlisted)"
 
 
 @dataclass
@@ -203,6 +258,7 @@ class Inp:
     label: str
     txt: Txt
     images: list[Img] = field(default_factory=list)
+    kind: str = ""  # "system_injected" or "tool_hook" for attachments; empty for conversation
 
 
 @dataclass
@@ -387,9 +443,31 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         if typ == "attachment":
             a = as_dict(r.get("attachment"))
             label = as_str(a.get("type")) or "attachment"
-            stats.attach[label] += 1
-            # injected by Claude Code, not typed by the operator or written by the model: role "system"
-            pending.append(Inp("system", f"attachment:{label}", clip(cfg, stats, attachment_text(a), w(f"{as_str(r.get('uuid'))}-attachment"))))
+            cls = attachment_class(label)
+            stats.attach[f"{label}|{cls}"] += 1
+            uid = as_str(r.get("uuid"))
+            if label == "queued_command":
+                body = as_str(a.get("prompt"))
+                if a.get("commandMode") == "prompt":
+                    # the operator (or a peer agent) wrote this while the model was working; there is no user
+                    # record for it (checked 2026-11-14: 788 records, 0 duplicated as user records)
+                    stats.midturn += 1
+                    t = clip(cfg, stats, body, w(f"{uid}-prompt"))
+                    peer = as_str(as_dict(a.get("origin")).get("kind")) == "peer"
+                    turn_starts.add(pos)
+                    turn = Turn(ts, ts, t, list(dict.fromkeys(TASK_RE.findall(body))), key=f"turn:{uid or len(p.turns)}")
+                    p.turns.append(turn)
+                    stats.turns += 1
+                    pending.append(Inp("user", "peer message" if peer else "typed (while the model worked)", t))
+                else:
+                    stats.notices += 1
+                    pending.append(Inp("user", "agent_result", clip(cfg, stats, body, w(f"{uid}-agentresult"))))
+            elif cls == "tool_hook":
+                pending.append(Inp("tool", f"attachment:{label}", clip(cfg, stats, attachment_text(a), w(f"{uid}-attachment")),
+                                   kind="tool_hook"))
+            else:
+                pending.append(Inp("system", f"attachment:{label}",
+                                   clip_short(cfg, stats, attachment_text(a), w(f"{uid}-attachment")), kind="system_injected"))
         elif typ == "user":
             content = as_dict(r.get("message")).get("content")
             blocks = as_list(content)
@@ -556,6 +634,10 @@ def task_attrs(t: Turn) -> dict[str, AttrVal]:
     return a
 
 
+def tag(i: Inp) -> str:
+    return f"{i.kind} · {i.label}" if i.kind else i.label
+
+
 def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     u = m.usage
     prompt = u["input"] + u["cache_read"] + u["cache_creation"]
@@ -583,7 +665,7 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
         "input.messages.total": len(m.inputs),
         "attachment.count": sum(1 for i in m.inputs if i.label.startswith("attachment:")),
         "attachment.types": ",".join(sorted({i.label.split(":", 1)[1] for i in m.inputs if i.label.startswith("attachment:")})),
-        "context.kind.system_injected": "attachment:* inputs (role system)",
+        "context.system_injected_inputs": sum(1 for i in m.inputs if i.kind == "system_injected"),
     }
     a.update(task_attrs(t))
     for i, inp in enumerate(m.inputs[:MAX_MSGS]):
@@ -593,13 +675,13 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
             # OpenInference multi-part message: one text part, then one image part per image
             # (message_content.type "image", message_content.image.image.url = data URI when small).
             a[f"{base}.contents.0.message_content.type"] = "text"
-            a[f"{base}.contents.0.message_content.text"] = f"[{inp.label}] {inp.txt.text}"
+            a[f"{base}.contents.0.message_content.text"] = f"[{tag(inp)}] {inp.txt.text}"
             for n, img in enumerate(inp.images, start=1):
                 a[f"{base}.contents.{n}.message_content.type"] = "image"
                 a[f"{base}.contents.{n}.message_content.image.image.url"] = img.data_uri or f"file://{img.path}"
         else:
-            a[f"{base}.content"] = f"[{inp.label}] {inp.txt.text}"
-    a["input.value"] = "\n\n".join(f"[{i.label}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
+            a[f"{base}.content"] = f"[{tag(inp)}] {inp.txt.text}"
+    a["input.value"] = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
     reply = "\n".join(x.text for x in m.texts)
     a["llm.output_messages.0.message.role"] = "assistant"
     a["llm.output_messages.0.message.content"] = reply
@@ -958,6 +1040,9 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.largest_cut = max(tot.stats.largest_cut, st.largest_cut)
         tot.stats.skipped.update(st.skipped)
         tot.stats.attach.update(st.attach)
+        tot.stats.midturn += st.midturn
+        tot.stats.notices += st.notices
+        tot.stats.shortened += st.shortened
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -980,7 +1065,8 @@ def print_totals(tot: Totals) -> None:
     s = tot.stats
     print(f"EXPORT 503 answers seen by the exporter={Count503.n}")
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
-    print(f"ATTACHMENT types kept as system input={dict(s.attach.most_common())}")
+    print(f"ATTACHMENT type|class counts={dict(s.attach.most_common())}")
+    print(f"OWNER mid-turn messages rendered as turns={s.midturn}; agent results rendered={s.notices}; system lines shortened (full text in files)={s.shortened}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
     if n:

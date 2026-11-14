@@ -314,3 +314,44 @@ def test_environment_attachment_is_one_line() -> None:
          "changes": [{"field": "workingDirectory", "from": "/old"}, {"field": "shell", "from": "sh"}]}
     assert b.attachment_text(a) == "cwd: /new (was /old) [shell changed]"
     assert b.attachment_text({"type": "environment", "snapshot": {"workingDirectory": "/x"}}) == "cwd: /x"
+
+
+def attach_session(tmp_path: Path) -> Path:
+    import json
+    def att(ts: str, uid: str, a: dict[str, object]) -> dict[str, object]:
+        return {"type": "attachment", "timestamp": ts, "uuid": uid, "attachment": a}
+    def asst(ts: str, mid: str) -> dict[str, object]:
+        return {"type": "assistant", "timestamp": ts, "message": {"id": mid, "model": "m", "usage": {}, "content": [{"type": "text", "text": "r"}]}}
+    rows = [
+        {"type": "user", "timestamp": "2026-11-01T10:00:00.000Z", "uuid": "u0", "message": {"role": "user", "content": "first task"}},
+        att("2026-11-01T10:00:01.000Z", "a1", {"type": "session_context", "context": "line one\nreach me at someone" + "@example.com\nmore"}),
+        att("2026-11-01T10:00:01.500Z", "a2", {"type": "file", "filename": "f", "content": "file content"}),
+        asst("2026-11-01T10:00:02.000Z", "m1"),
+        att("2026-11-01T10:00:03.000Z", "q1", {"type": "queued_command", "commandMode": "prompt", "prompt": "operator mid-turn task", "origin": {"kind": "human"}}),
+        att("2026-11-01T10:00:03.500Z", "q2", {"type": "queued_command", "commandMode": "task-notification", "prompt": "agent finished"}),
+        asst("2026-11-01T10:00:04.000Z", "m2"),
+    ]
+    f = tmp_path / "att.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return f
+
+
+def test_attachment_classes_midturn_and_email(tmp_path: Path) -> None:
+    f = attach_session(tmp_path)
+    st = b.Stats()
+    cfg = b.Cfg(text_dir=tmp_path / "text", write_images=True)
+    plans = b.build_plan(b.Job(f, "att.jsonl", "att", False), cfg, st, {})
+    turns = [p for p in plans if p.name == "interaction"]
+    assert len(turns) == 2 and st.midturn == 1 and st.notices == 1  # the mid-turn message is its own turn
+    assert turns[1].attrs["input.value"] == "operator mid-turn task" and turns[1].attrs["task.id"] == "task"
+    llm1, llm2 = [p for p in plans if p.name == "llm_request"]
+    ctx = str(llm1.attrs["llm.input_messages.1.message.content"])
+    assert llm1.attrs["llm.input_messages.1.message.role"] == "system" and ctx.startswith("[system_injected · attachment:session_context] line one")
+    assert "example.com" not in ctx and st.masked["email"] == 1  # email masked, also in the saved full text
+    saved = next((tmp_path / "text" / "att").glob("a1-attachment.txt")).read_text()
+    assert "[masked:email]" in saved and "more" in saved  # full text kept in the file
+    assert llm1.attrs["llm.input_messages.2.message.role"] == "tool" and "tool_hook · attachment:file" in str(llm1.attrs["llm.input_messages.2.message.content"])
+    in2 = str(llm2.attrs["input.value"])
+    assert "[typed (while the model worked)] operator mid-turn" in in2 and "[agent_result] agent finished" in in2
+    assert st.attach["queued_command|conversation"] == 2 and st.attach["session_context|system_injected"] == 1
+    assert st.attach["file|tool_hook"] == 1
