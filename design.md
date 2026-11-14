@@ -1,6 +1,6 @@
-# Harness experiment — design (draft v0, 2026-11-13, not started)
+# Harness experiment — design (draft v0, 2026-11-13; status updated 2026-11-14)
 
-Status: DRAFT. Nothing counted, nothing built. The operator says "start".
+Status: DRAFT. Tools built and tested (see README). The operator said "start" on 2026-11-13; the first flip (task) was voided on 2026-11-14 and is a baseline record. The dated `pre-registration.md` now governs arms, units, scoring and the stop rule. Findings so far: `findings.md`; the draft design rules they support: `harness-spec.md`.
 
 ## Question
 In a coordinator-plus-builders workflow, do file-based state, short agent replies and checked failure notes reduce wasted work and compactions, without raising defects?

@@ -2,14 +2,16 @@
 
 Private research repo. Question: in a coordinator-plus-builders agent workflow, do file-based state, short agent replies and checked failure notes reduce wasted work and compactions, without raising defects?
 
-Status: tools built, baseline of two tasks logged, experiment NOT started. The operator says "start".
+Status (2026-11-14): tools built and tested; baseline tasks logged; pre-registration written; no counted flip yet (the first flip was voided). Living documents: `findings.md` (what we measured, with evidence and status), `harness-spec.md` (what a better harness is, v0), `log/journal.md` (what we did).
 
-- `design.md`: experiment design (draft).
+- `findings.md`, `harness-spec.md`, `log/journal.md`: findings index, harness design rules, running journal (kept current).
+- `design.md`, `pre-registration.md`: experiment design (draft) and the dated pre-registration.
 - `counting-rules.md`, `log-schema.md`: what we count and how. The operator reads these before any count.
 - `papers/`: reader summaries of 14 papers.
 - `templates/`: state file, lesson, brief addendum.
-- `log/tasks.jsonl`: one record per task. `log/arms.jsonl`: coin flips, empty until "start".
-- `reports/`: first run and search test.
+- `log/tasks.jsonl`: one record per task. `log/arms.jsonl`: coin flips (one void record).
+- `reports/`: first run, search test, Phoenix trace test, backfill, 30-day corrections baseline.
+- `tools/`: `harness_log.py` (sessions, compactions, tasks, cost, by-day, flip, context, recall), `label_messages.py`, `label_agreement.py`, `backfill_phoenix.py`, `ui_shot.cjs`.
 
 ## Tools (`tools/harness_log.py`, Python 3.12, standard library)
 Run: `python3 tools/harness_log.py <command>`. Tests: `uv run --with pytest python -m pytest -q`.
