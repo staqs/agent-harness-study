@@ -462,6 +462,52 @@ def context_breakdown(path: Path) -> dict[str, object]:
     }
 
 
+def recall(path: Path, query: str, limit: int = 5, width: int = 90) -> list[dict[str, object]]:
+    """Find `query` (case-insensitive) in the text of one session, newest first, with a short snippet.
+
+    Purpose: compaction keeps a summary only; the transcript keeps everything. This lets a later turn
+    re-read a detail instead of trusting a summary. `phase` says if the hit is before or after the
+    last compaction boundary in the file. Searches user text, assistant text, tool inputs, tool results.
+    """
+    q = query.lower()
+    hits: list[dict[str, object]] = []
+    boundaries = 0
+    for r in read_lines(path):
+        if is_boundary(r):
+            boundaries += 1
+            continue
+        t = as_str(r.get("type"))
+        content = as_dict(r.get("message")).get("content")
+        texts: list[tuple[str, str]] = []
+        if isinstance(content, str):
+            texts.append((t, content))
+        for b in as_list(content):
+            bd = as_dict(b)
+            bt = as_str(bd.get("type"))
+            if bt == "text":
+                texts.append((t, as_str(bd.get("text"))))
+            elif bt == "tool_use":
+                texts.append(("tool_call:" + as_str(bd.get("name")), json.dumps(bd.get("input"))))
+            elif bt == "tool_result":
+                rc = bd.get("content")
+                if isinstance(rc, list):
+                    texts.append(("tool_result", " ".join(as_str(as_dict(x).get("text")) for x in rc)))
+                else:
+                    texts.append(("tool_result", as_str(rc)))
+        for kind, text in texts:
+            if "harness_log.py recall" in text:
+                continue  # never match our own invocations (the query text sits in them)
+            i = text.lower().find(q)
+            if i >= 0:
+                snip = text[max(0, i - width): i + len(query) + width].replace("\n", " ")
+                hits.append({"time": as_str(r.get("timestamp")), "kind": kind, "compactions_before_this": boundaries,
+                             "snippet": snip})
+    last = boundaries
+    for h in hits:
+        h["phase"] = "after last compaction" if h["compactions_before_this"] == last else "before a compaction"
+    return hits[-limit:][::-1]
+
+
 def emit(data: dict[str, object], out: str | None) -> None:
     text = json.dumps(data, indent=2, sort_keys=True)
     print(text)
@@ -479,7 +525,9 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall"])
+    ap.add_argument("--query", help="recall: text to find")
+    ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--session", help="context: session id prefix")
     ap.add_argument("--task")
     ap.add_argument("--risk")
@@ -528,6 +576,13 @@ def main(argv: list[str]) -> int:
         if len(hits) != 1:
             raise SystemExit(f"--session must match exactly one file, matched {len(hits)}")
         emit({"session": hits[0].stem, **context_breakdown(hits[0])}, a.out)
+    elif a.command == "recall":
+        if not a.session or not a.query:
+            raise SystemExit("recall needs --session <id prefix> and --query <text>")
+        hits_f = [p for p in session_files(a.root) if p.stem.startswith(a.session)]
+        if len(hits_f) != 1:
+            raise SystemExit(f"--session must match exactly one file, matched {len(hits_f)}")
+        emit({"session": hits_f[0].stem, "query": a.query, "hits": recall(hits_f[0], a.query, a.limit)}, a.out)
     elif a.command == "flip":
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")

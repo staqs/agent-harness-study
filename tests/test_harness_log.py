@@ -183,3 +183,28 @@ def test_context_attachments_are_split_by_type_not_by_the_word_hook(tmp_path: Pa
     by = h.context_breakdown(f)["by_kind"]
     assert isinstance(by, dict)
     assert set(by) == {"attachment:hook_success:UserPromptSubmit", "attachment:prompt_snapshot"}
+
+
+def test_recall_finds_text_before_and_after_a_compaction(tmp_path: Path) -> None:
+    import json
+    rows = [
+        {"type": "user", "timestamp": "t1", "message": {"content": "we have 44 files in the folder"}},
+        {"type": "system", "subtype": "compact_boundary"},
+        {"type": "user", "isCompactSummary": True, "timestamp": "t2", "message": {"content": "summary: about 58 files"}},
+        {"type": "user", "timestamp": "t3", "message": {"content": [{"type": "tool_result", "tool_use_id": "x", "content": "wc says 44 files"}]}},
+    ]
+    f = tmp_path / "r.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    hits = h.recall(f, "44 files")
+    assert [x["phase"] for x in hits] == ["after last compaction", "before a compaction"]   # newest first
+    assert hits[1]["time"] == "t1" and "44 files in the folder" in str(hits[1]["snippet"])
+    assert h.recall(f, "nothing like this") == []
+
+
+def test_recall_ignores_its_own_invocation(tmp_path: Path) -> None:
+    import json
+    rows = [{"type": "assistant", "timestamp": "t1", "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "u", "name": "Bash", "input": {"command": "python3 tools/harness_log.py recall --query secretword"}}]}}]
+    f = tmp_path / "s.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    assert h.recall(f, "secretword") == []
