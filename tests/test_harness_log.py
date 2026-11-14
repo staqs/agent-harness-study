@@ -394,8 +394,8 @@ def test_flip_ignores_text_and_read_mentions(tmp_path: Path) -> None:  # (a)
 def test_flip_refuses_builder_dispatch(tmp_path: Path) -> None:  # (b)
     import random
     import pytest
-    for i, inp in enumerate([{"prompt": "build task", "model": "sonnet"},
-                             {"prompt": "build task", "subagent_type": "worktree-builder"}]):
+    for i, inp in enumerate([{"prompt": "Board task task — fix it", "model": "sonnet"},
+                             {"prompt": "Board task task — fix it", "subagent_type": "worktree-builder"}]):
         root = _flip_root(tmp_path / f"r{i}", [_tool_row("2026-11-14T08:00:00Z", "a", "Agent", inp)])
         with pytest.raises(SystemExit, match="builder dispatch"):
             h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
@@ -425,7 +425,7 @@ def test_flip_allows_planner_dispatch_and_later_and_other_ids(tmp_path: Path) ->
         _tool_row("2026-11-14T08:00:00Z", "a", "Agent", {"prompt": "plan task", "model": "opus", "subagent_type": "Plan"}),
         _tool_row("2026-11-14T08:01:00Z", "b", "Agent", {"prompt": "search task", "model": "haiku"}),
         _tool_row("2026-11-14T08:02:00Z", "c", "Bash", {"command": "git worktree add ../w -b x  # task"}),
-        _tool_row("2026-11-14T23:00:00Z", "d", "Agent", {"prompt": "build task", "model": "sonnet"}),
+        _tool_row("2026-11-14T23:00:00Z", "d", "Agent", {"prompt": "Board task task — fix it", "model": "sonnet"}),
     ]
     root = _flip_root(tmp_path, rows)
     assert "arm" in h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
@@ -450,3 +450,49 @@ def test_flip_evidence_dedupes_and_reads_subagent_files(tmp_path: Path) -> None:
     (sub / "agent-1.jsonl").write_text(json.dumps(_tool_row("2026-11-14T08:05:00Z", "m2", "Bash", {"command": "git checkout -b task"})) + "\n")
     found = h.work_started_evidence(root, "task", _NOW)
     assert sorted(k for k, _ in found) == ["pr create", "worktree or branch"]
+
+
+def _found(tmp_path: Path, name: str, inp: dict[str, object], task: str) -> list[tuple[str, str]]:
+    root = _flip_root(tmp_path, [_tool_row("2026-11-14T08:00:00Z", "a", name, inp)])
+    return h.work_started_evidence(root, task, _NOW)
+
+
+def test_evidence_ignores_command_words_inside_a_heredoc(tmp_path: Path) -> None:
+    cmd = "tools/dev/note.sh task x <<'TEXT'\nran gh pr create and git worktree add for task\nTEXT\n"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
+    cmd2 = "cat <<EOF\ngit checkout -b task\nEOF\necho done"
+    assert _found(tmp_path / "x", "Bash", {"command": cmd2}, "task") == []
+    cmd3 = "note.sh task --note 'then gh pr create for task'"
+    assert _found(tmp_path / "y", "Bash", {"command": cmd3}, "task") == []
+
+
+def test_evidence_needs_command_and_id_on_the_same_line(tmp_path: Path) -> None:
+    cmd = "echo task\ngit worktree add ../x -b other"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
+    cmd2 = "echo hi\ncd r && git worktree add ../x -b p9-8-2-fix origin/develop"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": cmd2}, "task")] == ["worktree or branch"]
+
+
+def test_evidence_search_agent_listing_ids_is_not_a_builder(tmp_path: Path) -> None:
+    inp = {"prompt": "check task, task and task against code", "model": "sonnet"}
+    assert _found(tmp_path, "Agent", inp, "task") == []
+
+
+def test_evidence_status_line_listing_ids_does_not_count(tmp_path: Path) -> None:
+    assert _found(tmp_path, "Bash", {"command": "echo 'open: task task, then wt.sh later'"}, "task") == []
+
+
+def test_evidence_real_builder_brief_counts(tmp_path: Path) -> None:
+    inp = {"prompt": "Board task task — fix the thing\nalso see task", "model": "sonnet"}
+    assert [k for k, _ in _found(tmp_path, "Agent", inp, "task")] == ["builder dispatch"]
+    assert _found(tmp_path / "x", "Agent", inp, "task") == []
+
+
+def test_evidence_flat_branch_forms_match_without_prefix_collisions(tmp_path: Path) -> None:
+    c = "git worktree add ../x -b p2581downloadmodel origin/develop"
+    assert [k for k, _ in _found(tmp_path, "Bash", {"command": c}, "task")] == ["worktree or branch"]
+    c2 = "git checkout -b p3-2-16"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": c2}, "task")] == ["worktree or branch"]
+    assert _found(tmp_path / "y", "Bash", {"command": "git checkout -b p3216x"}, "task") == []
+    assert _found(tmp_path / "z", "Bash", {"command": "git checkout -b p3-2-160"}, "task") == []
+    assert _found(tmp_path / "w", "Bash", {"command": "git checkout -b p3216"}, "task") == []
