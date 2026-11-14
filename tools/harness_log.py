@@ -12,6 +12,8 @@ Facts verified against real transcripts on 2026-11-13 (see reports/).
 from __future__ import annotations
 
 import argparse
+import hashlib
+import secrets
 import json
 import random
 import re
@@ -466,6 +468,50 @@ def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str) ->
     return rec
 
 
+ARM_NAMES = ("optional_steps_on", "optional_steps_off")
+
+
+def arms_records(arms_path: Path) -> list[dict[str, object]]:
+    lines = arms_path.read_text(encoding="utf-8").splitlines() if arms_path.exists() else []
+    out: list[dict[str, object]] = []
+    for line in lines:
+        if line.strip():
+            d = as_dict(json.loads(line))
+            if d:
+                out.append(d)
+    return out
+
+
+def day_arm(seed: str, day: str) -> str:
+    """Fixed seeded rule: first byte of sha256("<seed>:<ISO date>") is even -> on, odd -> off."""
+    return ARM_NAMES[hashlib.sha256(f"{seed}:{day}".encode("utf-8")).digest()[0] % 2]
+
+
+def assign_day(arms_path: Path, day: str, now: str, commit: bool, init_seed: bool = False) -> dict[str, object]:
+    """Coordinator-side optional steps are assigned PER DAY (pre-registration.md). The seed lives in a header record
+    {"record": "day_seed", "seed": ...} in arms.jsonl. Dry run by default; only commit=True appends, and never twice for a day.
+    A missing seed is created only with init_seed and commit (never in a dry run)."""
+    datetime.strptime(day, "%Y-%m-%d")
+    recs = arms_records(arms_path)
+    seeds = [as_str(r.get("seed")) for r in recs if r.get("record") == "day_seed" and as_str(r.get("seed"))]
+    appended: list[dict[str, object]] = []
+    if not seeds:
+        if not (init_seed and commit):
+            raise SystemExit("no day_seed record in arms.jsonl; run assign-day --init-seed --commit once to create it")
+        appended.append({"record": "day_seed", "seed": secrets.token_hex(16), "created_at": now})
+        seeds = [as_str(appended[0]["seed"])]
+    done = [r for r in recs if r.get("record") == "day_arm" and r.get("day") == day]
+    rec: dict[str, object] = {"record": "day_arm", "day": day, "arm": day_arm(seeds[0], day), "assigned_at": now}
+    if done:
+        return {**done[0], "committed": False, "already_assigned": True}
+    if commit:
+        appended.append(rec)
+        with arms_path.open("a", encoding="utf-8") as fh:
+            for r in appended:
+                fh.write(json.dumps(r, sort_keys=True) + "\n")
+    return {**rec, "committed": commit, "already_assigned": False}
+
+
 def context_breakdown(path: Path) -> dict[str, object]:
     """What fills one session file: characters by kind, plus the biggest tool results by tool name.
 
@@ -711,11 +757,14 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall", "reasoning-check"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall", "reasoning-check", "assign-day"])
     ap.add_argument("--query", help="recall: text to find")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--session", help="context: session id prefix")
     ap.add_argument("--agent-type", help="reasoning-check: only runs whose meta agentType matches")
+    ap.add_argument("--date", help="assign-day: ISO date (default today, UTC)")
+    ap.add_argument("--commit", action="store_true", help="assign-day: append the record (default is a dry run)")
+    ap.add_argument("--init-seed", action="store_true", help="assign-day: create the seed record if missing (needs --commit)")
     ap.add_argument("--task")
     ap.add_argument("--risk")
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
@@ -772,6 +821,10 @@ def main(argv: list[str]) -> int:
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")
         emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
+    elif a.command == "assign-day":
+        now_utc = datetime.now(timezone.utc)
+        emit(assign_day(a.arms, a.date or now_utc.strftime("%Y-%m-%d"), now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        a.commit, a.init_seed), None)
     elif a.command == "reasoning-check":
         emit(reasoning_check(a.root, None if a.all else days7, None, a.agent_type), a.out)
     elif a.command == "by-day":

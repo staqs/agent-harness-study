@@ -308,3 +308,26 @@ def test_reasoning_check_counts_plans_by_kind_and_day(tmp_path: Path) -> None:
     bd = out["by_day"]
     assert isinstance(bd, dict) and list(bd) == ["2026-11-13"]                                  
     assert "Task." not in str(out)                                                  # counts only, never text
+
+
+def test_assign_day_is_seeded_dry_by_default_and_commits_once(tmp_path: Path) -> None:
+    import json
+    import pytest
+    arms = tmp_path / "arms.jsonl"
+    arms.write_text(json.dumps({"task_id": "task", "arm": "optional_steps_on"}) + "\n")   # pre-existing history
+    before = arms.read_text()
+    with pytest.raises(SystemExit):                                  # no seed: a dry run never creates one
+        h.assign_day(arms, "2026-11-14", "t", commit=False)
+    assert arms.read_text() == before
+    first = h.assign_day(arms, "2026-11-14", "t1", commit=True, init_seed=True)
+    assert first["committed"] is True and first["arm"] in h.ARM_NAMES
+    lines = arms.read_text().splitlines()
+    assert len(lines) == 3 and lines[0] == before.strip()           # history kept; seed + one day record appended
+    dry = h.assign_day(arms, "2026-11-15", "t2", commit=False)      # dry run: same file
+    assert dry["committed"] is False and len(arms.read_text().splitlines()) == 3
+    assert dry["arm"] == h.assign_day(arms, "2026-11-15", "t3", commit=False)["arm"]   # same date, same arm
+    again = h.assign_day(arms, "2026-11-14", "t4", commit=True)     # second --commit for the same day
+    assert again["already_assigned"] is True and again["arm"] == first["arm"]
+    assert len(arms.read_text().splitlines()) == 3
+    seed = json.loads(lines[1])["seed"]
+    assert [h.day_arm(seed, f"2026-12-{d:02d}") for d in range(1, 31)].count("optional_steps_on") not in (0, 30)   # rule uses both arms
