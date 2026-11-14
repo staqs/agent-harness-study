@@ -1172,13 +1172,18 @@ def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> li
     return build_parts(job, cfg, stats, task_map).flat()
 
 
+ID_SALT = ""  # empty = the original ids. Phoenix drops a span whose ids it already holds, even under another project name,
+# so a second project (a re-ingest that keeps the first) needs ids of its own: set a salt with --id-salt (2026-11-14, F35).
+
+
 def span_id_of(rel: str, key: str) -> int:
-    n = int.from_bytes(hashlib.sha256(f"{rel}|{key}".encode()).digest()[:8], "big")
+    n = int.from_bytes(hashlib.sha256(f"{ID_SALT}|{rel}|{key}".encode() if ID_SALT else f"{rel}|{key}".encode()).digest()[:8], "big")
     return n or 1
 
 
 def trace_id_of(rel: str, key: str = "root") -> int:
-    return int.from_bytes(hashlib.sha256(f"trace|{rel}|{key}".encode()).digest()[:16], "big") or 1
+    raw = f"{ID_SALT}|trace|{rel}|{key}" if ID_SALT else f"trace|{rel}|{key}"
+    return int.from_bytes(hashlib.sha256(raw.encode()).digest()[:16], "big") or 1
 
 
 class Count503(logging.Handler):
@@ -1566,7 +1571,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
     ap.add_argument("--reconcile", action="store_true", help="dry run over all transcripts: count what is in them against what would be sent, counts only")
     ap.add_argument("--verify-phoenix", default="", metavar="PROJECT", help="with --reconcile: also read this project back through REST and compare")
+    ap.add_argument("--id-salt", default="", help="mix this text into every trace and span id. Needed for a second project that must hold the same data: "
+                    "Phoenix drops a span whose ids it already holds, even under another project name. Keep the same salt for that project's watch.")
     a = ap.parse_args(argv)
+    sys.modules[__name__].ID_SALT = a.id_salt
     cfg = Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
               write_images=not a.dry_run, inline_kb=a.image_inline_kb)
     if a.reconcile:
