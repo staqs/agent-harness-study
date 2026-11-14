@@ -29,7 +29,12 @@ Counts as in counting-rules.md. task is counted as a wasted dispatch under rule 
 Stop an arm if, after 10 tasks in each arm, it shows 2 or more MORE wasted dispatches than the other arm, or if any defect after merge traces to an optional step. Defect-after-merge checks wait at least 14 days after the last merge before a final read; an early traced defect still stops the arm at once.
 
 ## Sample size
-OPEN, to do before the first counted flip: compute the smallest difference in wasted-dispatch rate that 20 tasks per arm can show, and write it here. With counts that are mostly zero, 20 tasks per arm may only show a large effect and cannot show "no harm". Not claimed until computed.
+Computed 2026-11-14 with `tools/sample_size.py` (exact two-sided Fisher test, alpha 0.05, enumeration not simulation; the function was checked against hand-computed cases). Wasted dispatch is counted 0 or 1 per task.
+- With 20 tasks per arm, 80% power to confirm a drop is reached only when the baseline rate is 40% or more: 0.40 to 0.03, 0.50 to 0.08. At baselines of 10%, 20% and 30%, no drop reaches 80% power.
+- After 0 wasted dispatches in 20 tasks, the one-sided 95% upper bound on the rate is 13.9%. So 20 clean tasks cannot show "no harm" below about 14%.
+- The stop rule (a gap of 2 or more wasted dispatches after 10 per arm) fires when nothing differs: 24% at a true rate of 10%, 39% at 20%, 46% at 30%. It fires 63% of the time for 0.30 against 0.10.
+- We do not know the baseline rate. The three baseline records hold one wasted dispatch (task), which is too few to estimate it.
+INTERPRETATION (the operator can change it): this run is a PILOT. It reports counts, spreads and the stop rule's firings per arm. It does not claim a significant effect, and it does not claim "no harm". The stop rule stays as the operator decided, but a firing is a signal to look at the tasks, not proof. To confirm an effect at a 20% baseline, the sample must be larger (run `python3 tools/sample_size.py 60` and read the table).
 
 ## Analysis plan
 Compare arms only inside the randomized period and inside a risk class. No before/after claims. Record task size or difficulty at claim time. Report spreads (min, median, max), not only means. Report every stop and every exclusion with its reason.
