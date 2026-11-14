@@ -208,3 +208,30 @@ def test_recall_ignores_its_own_invocation(tmp_path: Path) -> None:
     f = tmp_path / "s.jsonl"
     f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     assert h.recall(f, "secretword") == []
+
+
+def _bucket_line(mid: str, ts: str, cc: int, split: tuple[int, int] | None) -> str:
+    import json
+    usage: dict[str, object] = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                                "cache_creation_input_tokens": cc}
+    if split is not None:
+        usage["cache_creation"] = {"ephemeral_5m_input_tokens": split[0], "ephemeral_1h_input_tokens": split[1]}
+    return json.dumps({"type": "assistant", "uuid": "u" + mid, "timestamp": ts,
+                       "message": {"id": mid, "model": "claude-opus-5", "content": [], "usage": usage}})
+
+
+def test_cache_writes_priced_per_bucket_and_unsplit_counted(tmp_path: Path) -> None:
+    # opus-5: input 5.0 -> 5m write 6.25, 1h write 10.0 per million
+    rows = [
+        _bucket_line("b1", "2026-11-13T10:00:00Z", 2_000_000, (1_000_000, 1_000_000)),   # split: 6.25 + 10.0
+        _bucket_line("b1", "2026-11-13T10:00:01Z", 2_000_000, (1_000_000, 1_000_000)),   # stream repeat, counted once
+        _bucket_line("b2", "2026-11-13T10:01:00Z", 1_000_000, None),                     # unsplit: 6.25 as 5m
+    ]
+    (tmp_path / "s.jsonl").write_text("\n".join(rows) + "\n")
+    tok, ex = h.cost_session_ex(tmp_path / "s.jsonl")
+    assert tok["main"]["claude-opus-5"]["cache_creation_input_tokens"] == 3_000_000
+    assert ex["main"]["claude-opus-5"] == {"cache_write_1h_tokens": 1_000_000, "unsplit_messages": 1}
+    d = h.dollars(tok, ex)
+    assert d["usd_by_role"] == {"ALL": 22.5, "main": 22.5}   # 6.25 + 10.0 + 6.25
+    assert d["unsplit_cache_write_messages"] == 1
+    assert h.cost_session(tmp_path / "s.jsonl") == tok

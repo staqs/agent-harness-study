@@ -22,10 +22,14 @@ from typing import Iterator
 # Requires a dash or dot suffix with digits: task, task. Bare P0/P2 never match.
 TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-# USD per million tokens: (input, output, cache read, cache write 5m). Source: the official pricing page
-# https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-13. Re-read before trusting later.
-# Longest model id prefix wins. Transcripts do not say 5m or 1h cache writes: 5m is used (lower bound).
-# claude-haiku-5-5 is tiered by prompt size on the page; the up-to-100k tier is used (lower bound).
+# USD per million tokens: (input, output, cache read, cache write 5m). The 1h write rate is input * CACHE_1H_MULT.
+# Source: the claude-api skill (shared/prompt-caching.md: "Cache writes cost 1.25x for 5-minute TTL, 2x for 1-hour TTL";
+# shared/models.md and the model sections for input, output and cache-read rates), read 2026-11-14.
+# Transcripts split writes in usage.cache_creation (ephemeral_5m_input_tokens, ephemeral_1h_input_tokens). When only the
+# flat cache_creation_input_tokens exists it is priced as 5m (lower bound) and counted as "unsplit".
+# Longest model id prefix wins. claude-haiku-5-5 is tiered by prompt size; the up-to-100k tier is used (lower bound).
+# claude-fable-5-2 is not in the skill: its row is kept from the 2026-11-13 pricing-page read, not re-verified.
+CACHE_1H_MULT = 2.0
 PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
     "claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
@@ -203,6 +207,8 @@ class Msg:
     ts: str
     usage: dict[str, int]
     agent_ids: set[str]
+    write_1h: int = 0       # cache-write tokens in the 1h bucket (part of cache_creation_input_tokens)
+    unsplit: bool = False   # cache writes present but no 5m/1h split in the record
 
 
 def messages_of(rows: list[dict[str, object]]) -> dict[str, Msg]:
@@ -217,9 +223,19 @@ def messages_of(rows: list[dict[str, object]]) -> dict[str, Msg]:
         ids = {as_str(as_dict(b).get("id")) for b in as_list(m.get("content"))
                if as_dict(b).get("type") == "tool_use" and as_dict(b).get("name") == "Agent"}
         prev = out.get(mid)
+        w1h, unsplit = cache_split(u)
         out[mid] = Msg(as_str(m.get("model")) or "unknown", prev.ts if prev else as_str(r.get("timestamp")),
-                       {k: as_int(u.get(k)) for k in TOKEN_KEYS}, ids | (prev.agent_ids if prev else set()))
+                       {k: as_int(u.get(k)) for k in TOKEN_KEYS}, ids | (prev.agent_ids if prev else set()), w1h, unsplit)
     return out
+
+
+def cache_split(usage: dict[str, object]) -> tuple[int, bool]:
+    """(1h-bucket tokens, unsplit). Unsplit = cache writes exist but usage.cache_creation has no 5m/1h figures."""
+    total = as_int(usage.get("cache_creation_input_tokens"))
+    cc = as_dict(usage.get("cache_creation"))
+    if "ephemeral_1h_input_tokens" in cc or "ephemeral_5m_input_tokens" in cc:
+        return min(as_int(cc.get("ephemeral_1h_input_tokens")), total), False
+    return 0, total > 0
 
 
 def compaction_stamps(rows: list[dict[str, object]]) -> list[str]:
@@ -244,15 +260,36 @@ def files_of(path: Path) -> list[tuple[bool, Path]]:
     return [(False, path)] + [(True, sp) for sp in subs]
 
 
-def cost_session(path: Path) -> dict[str, dict[str, dict[str, int]]]:
-    """role -> model -> four token numbers, once per message.id."""
+Extras = dict[str, dict[str, dict[str, int]]]
+
+
+def cost_session_ex(path: Path) -> tuple[dict[str, dict[str, dict[str, int]]], Extras]:
+    """role -> model -> four token numbers, once per message.id; plus role -> model -> 1h write tokens and unsplit count."""
     out: dict[str, dict[str, dict[str, int]]] = {}
+    ex: Extras = {}
     for is_sub, fp in files_of(path):
         for m in messages_of(list(read_lines(fp))).values():
-            slot = out.setdefault(role_name(is_sub, m.model), {}).setdefault(m.model, blank())
+            role = role_name(is_sub, m.model)
+            slot = out.setdefault(role, {}).setdefault(m.model, blank())
             for k in TOKEN_KEYS:
                 slot[k] += m.usage[k]
-    return out
+            e = ex.setdefault(role, {}).setdefault(m.model, {"cache_write_1h_tokens": 0, "unsplit_messages": 0})
+            e["cache_write_1h_tokens"] += m.write_1h
+            e["unsplit_messages"] += 1 if m.unsplit else 0
+    return out, ex
+
+
+def cost_session(path: Path) -> dict[str, dict[str, dict[str, int]]]:
+    """role -> model -> four token numbers, once per message.id."""
+    return cost_session_ex(path)[0]
+
+
+def merge_extras(into: Extras, src: Extras) -> None:
+    for role, models in src.items():
+        for model, e in models.items():
+            slot = into.setdefault(role, {}).setdefault(model, {"cache_write_1h_tokens": 0, "unsplit_messages": 0})
+            for k, v in e.items():
+                slot[k] += v
 
 
 def price_of(model: str) -> tuple[float, float, float, float] | None:
@@ -260,10 +297,12 @@ def price_of(model: str) -> tuple[float, float, float, float] | None:
     return PRICES[max(best, key=len)] if best else None
 
 
-def dollars(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, object]:
-    """role -> USD, plus ALL. Models with no price row are listed, never guessed."""
+def dollars(c: dict[str, dict[str, dict[str, int]]], extras: Extras | None = None) -> dict[str, object]:
+    """role -> USD, plus ALL. Models with no price row are listed, never guessed.
+    Cache writes: the 1h bucket at input * CACHE_1H_MULT, the rest at the 5m rate."""
     out: dict[str, float] = {}
     unpriced: set[str] = set()
+    unsplit = 0
     for role, models in c.items():
         for model, t in models.items():
             pr = price_of(model)
@@ -271,13 +310,19 @@ def dollars(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, object]:
                 if sum(t.values()):
                     unpriced.add(model)
                 continue
+            e = (extras or {}).get(role, {}).get(model, {})
+            w1h = min(e.get("cache_write_1h_tokens", 0), t["cache_creation_input_tokens"])
+            unsplit += e.get("unsplit_messages", 0)
             usd = (t["input_tokens"] * pr[0] + t["output_tokens"] * pr[1]
-                   + t["cache_read_input_tokens"] * pr[2] + t["cache_creation_input_tokens"] * pr[3]) / 1_000_000
+                   + t["cache_read_input_tokens"] * pr[2]
+                   + (t["cache_creation_input_tokens"] - w1h) * pr[3] + w1h * pr[0] * CACHE_1H_MULT) / 1_000_000
             out[role] = out.get(role, 0.0) + usd
     out["ALL"] = sum(out.values())
     return {"usd_by_role": {k: round(v, 2) for k, v in sorted(out.items())},
             "unpriced_models": sorted(unpriced),
-            "note": "lower bound: cache writes priced at 5m rate; haiku-5-5 at the up-to-100k tier"}
+            "unsplit_cache_write_messages": unsplit,
+            "note": "cache writes priced per bucket (1h at 2x input, 5m at 1.25x); unsplit messages priced as 5m (lower bound); "
+                    "haiku-5-5 at the up-to-100k tier"}
 
 
 def cache_read_shares(c: dict[str, dict[str, dict[str, int]]]) -> dict[str, float]:
@@ -562,13 +607,15 @@ def main(argv: list[str]) -> int:
     elif a.command == "cost":
         per_session: dict[str, object] = {}
         total: dict[str, dict[str, dict[str, int]]] = {}
+        total_ex: Extras = {}
         for sess in select(a.root, None if a.all else a.days):
-            c = cost_session(a.root / sess.path)
+            c, ex = cost_session_ex(a.root / sess.path)
             per_session[sess.session_id] = {"tokens": c, "cache_read_share": cache_read_shares(c)}
             merge_cost(total, c)
+            merge_extras(total_ex, ex)
         emit({"window_days": None if a.all else a.days, "per_session": per_session,
               "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
-              "total_dollars": dollars(total)}, a.out)
+              "total_dollars": dollars(total, total_ex)}, a.out)
     elif a.command == "context":
         if not a.session:
             raise SystemExit("context needs --session <id prefix>")
