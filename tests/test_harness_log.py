@@ -235,3 +235,18 @@ def test_cache_writes_priced_per_bucket_and_unsplit_counted(tmp_path: Path) -> N
     assert d["usd_by_role"] == {"ALL": 22.5, "main": 22.5}   # 6.25 + 10.0 + 6.25
     assert d["unsplit_cache_write_messages"] == 1
     assert h.cost_session(tmp_path / "s.jsonl") == tok
+
+
+def test_workflow_subagent_files_are_read_and_counted(tmp_path: Path) -> None:
+    _make_session(tmp_path)
+    wf = tmp_path / "s1" / "subagents" / "workflows" / "wf_abc"
+    wf.mkdir(parents=True)
+    (wf / "agent-w1.jsonl").write_text(_line("w1", "claude-sonnet-5", "2026-11-13T13:00:00Z", (1, 2, 3, 4)) + "\n")
+    (wf / "journal.jsonl").write_text(_line("j1", "claude-sonnet-5", "2026-11-13T13:00:00Z", (999, 999, 999, 999)) + "\n")
+    c = h.cost_session(tmp_path / "s1.jsonl")
+    assert c["sub_sonnet"]["claude-sonnet-5"]["output_tokens"] == 202           # 200 + workflow 2; journal ignored
+    s = h.scan_session(tmp_path / "s1.jsonl")
+    assert (s.subagent_files, s.workflow_files) == (3, 1)
+    assert h.files_read(tmp_path) == {"main": 1, "subagent": 3, "of_which_workflow": 1}
+    d = h.by_day(tmp_path, 7, today="2026-11-13")
+    assert d["2026-11-13"]["subagents"]["messages"] == 3

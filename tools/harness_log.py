@@ -5,7 +5,9 @@ Facts verified against real transcripts on 2026-11-13 (see reports/).
   Tokens and tool calls are deduplicated by message.id / tool_use id.
 - A compaction writes TWO lines: a system line (subtype compact_boundary) and a
   user line (isCompactSummary). They alternate strictly, so one event = one pair.
-- Subagent runs live in <session-id>/subagents/agent-*.jsonl, isSidechain true.
+- Subagent runs live in <session-id>/subagents/agent-*.jsonl, isSidechain true. Workflow subagents live one level
+  deeper: <session-id>/subagents/workflows/wf_<id>/agent-*.jsonl (verified 2026-11-14: 154 files; none are named
+  "workflow*"). wf_*/journal.jsonl files are not agent runs and are not read.
 """
 from __future__ import annotations
 
@@ -134,6 +136,7 @@ class Session:
     tokens: dict[str, dict[str, int]] = field(default_factory=dict)
     subagent_tokens: dict[str, dict[str, int]] = field(default_factory=dict)
     subagent_files: int = 0
+    workflow_files: int = 0   # part of subagent_files: those under subagents/workflows/
     agent_calls: int = 0
     compactions: Compactions = field(default_factory=Compactions)
 
@@ -177,12 +180,12 @@ def scan_session(path: Path) -> Session:
     s.tokens, s.assistant_messages, agent_ids = add_tokens(rows)
     s.agent_calls = len(agent_ids)
     s.compactions = count_compactions(iter(rows))
-    sub_dir = path.with_suffix("") / "subagents"
-    if sub_dir.is_dir():
-        for sp in sorted(sub_dir.glob("agent-*.jsonl")):
-            s.subagent_files += 1
-            t, _, _ = add_tokens(list(read_lines(sp)))
-            merge(s.subagent_tokens, t)
+    for sp in subagent_paths(path):
+        s.subagent_files += 1
+        if is_workflow_file(sp):
+            s.workflow_files += 1
+        t, _, _ = add_tokens(list(read_lines(sp)))
+        merge(s.subagent_tokens, t)
     return s
 
 
@@ -254,10 +257,25 @@ def compaction_stamps(rows: list[dict[str, object]]) -> list[str]:
     return out
 
 
-def files_of(path: Path) -> list[tuple[bool, Path]]:
+def subagent_paths(path: Path) -> list[Path]:
+    """Every subagent run file of one session: subagents/agent-*.jsonl and subagents/workflows/wf_*/agent-*.jsonl."""
     sub_dir = path.with_suffix("") / "subagents"
-    subs = sorted(sub_dir.glob("agent-*.jsonl")) if sub_dir.is_dir() else []
-    return [(False, path)] + [(True, sp) for sp in subs]
+    return sorted(sub_dir.rglob("agent-*.jsonl")) if sub_dir.is_dir() else []
+
+
+def is_workflow_file(p: Path) -> bool:
+    return "workflows" in p.parts
+
+
+def files_of(path: Path) -> list[tuple[bool, Path]]:
+    return [(False, path)] + [(True, sp) for sp in subagent_paths(path)]
+
+
+def files_read(root: Path, paths: list[Path] | None = None) -> dict[str, int]:
+    """Count of transcript files the commands read: main, subagent (all) and the workflow ones among them."""
+    ps = session_files(root) if paths is None else paths
+    subs = [sp for p in ps for sp in subagent_paths(p)]
+    return {"main": len(ps), "subagent": len(subs), "of_which_workflow": sum(1 for sp in subs if is_workflow_file(sp))}
 
 
 Extras = dict[str, dict[str, dict[str, int]]]
@@ -385,7 +403,7 @@ def session_json(s: Session) -> dict[str, object]:
         "session_id": s.session_id, "first_ts": s.first_ts, "last_ts": s.last_ts,
         "branches": sorted(s.branches), "assistant_messages": s.assistant_messages,
         "tokens_by_model": s.tokens, "subagent_files": s.subagent_files,
-        "subagent_tokens_by_model": s.subagent_tokens, "agent_calls": s.agent_calls,
+        "subagent_tokens_by_model": s.subagent_tokens, "workflow_files": s.workflow_files, "agent_calls": s.agent_calls,
         "compactions": s.compactions.events,
     }
 
@@ -608,12 +626,14 @@ def main(argv: list[str]) -> int:
         per_session: dict[str, object] = {}
         total: dict[str, dict[str, dict[str, int]]] = {}
         total_ex: Extras = {}
-        for sess in select(a.root, None if a.all else a.days):
+        sel = select(a.root, None if a.all else a.days)
+        for sess in sel:
             c, ex = cost_session_ex(a.root / sess.path)
             per_session[sess.session_id] = {"tokens": c, "cache_read_share": cache_read_shares(c)}
             merge_cost(total, c)
             merge_extras(total_ex, ex)
-        emit({"window_days": None if a.all else a.days, "per_session": per_session,
+        emit({"window_days": None if a.all else a.days, "files_read": files_read(a.root, [a.root / x.path for x in sel]),
+              "per_session": per_session,
               "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
               "total_dollars": dollars(total, total_ex)}, a.out)
     elif a.command == "context":
@@ -635,7 +655,7 @@ def main(argv: list[str]) -> int:
             raise SystemExit("flip needs --task and --risk")
         emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
     elif a.command == "by-day":
-        emit({"days": by_day(a.root, a.days)}, a.out)
+        emit({"files_read": files_read(a.root), "days": by_day(a.root, a.days)}, a.out)
     else:
         tm = map_tasks(a.root)
         emit({"distinct_task_ids": len(tm),
