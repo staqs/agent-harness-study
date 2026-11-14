@@ -250,3 +250,19 @@ def test_workflow_subagent_files_are_read_and_counted(tmp_path: Path) -> None:
     assert h.files_read(tmp_path) == {"main": 1, "subagent": 3, "of_which_workflow": 1}
     d = h.by_day(tmp_path, 7, today="2026-11-13")
     assert d["2026-11-13"]["subagents"]["messages"] == 3
+
+
+def test_compactions_and_by_day_report_the_same_total(tmp_path: Path) -> None:
+    import json
+    _make_session(tmp_path)   # main: one event on 2026-11-13
+    b = json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-11-13T12:10:00Z"})
+    s = json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-11-13T12:10:01Z"})
+    old = json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-10-01T09:00:00Z"})   # outside window
+    (tmp_path / "s1" / "subagents" / "agent-a.jsonl").write_text(
+        (tmp_path / "s1" / "subagents" / "agent-a.jsonl").read_text() + b + "\n" + s + "\n" + old + "\n")
+    day = h.by_day(tmp_path, 7, today="2026-11-13")
+    by_day_total = sum(side["compactions"] for d in day.values() for side in d.values())
+    t = h.compaction_totals(tmp_path, 7, today="2026-11-13")
+    assert t["deduplicated_events"] == by_day_total == 2          # main 1 + subagent 1 (the old one is outside the window)
+    assert t["by_side"] == {"main": 1, "subagents": 1}
+    assert h.compaction_totals(tmp_path, None)["deduplicated_events"] == 3   # all time includes the old event

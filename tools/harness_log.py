@@ -361,10 +361,38 @@ def merge_cost(into: dict[str, dict[str, dict[str, int]]], src: dict[str, dict[s
         merge(into.setdefault(role, {}), models)
 
 
+def window_keys(days: int, today: str | None = None) -> list[str]:
+    """UTC dates of the window, oldest first. Shared by by_day and compaction_totals so both use one window."""
+    end = datetime.strptime(today, "%Y-%m-%d") if today else datetime.now(timezone.utc).replace(tzinfo=None)
+    return [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days - 1, -1, -1)]
+
+
+def compaction_events(root: Path) -> list[tuple[str, str, str]]:
+    """The one compaction dedupe for the whole tool: (side, session id, UTC timestamp) per event, over the same
+    file set the token commands read (main files plus every subagent file). by_day and compactions both use it."""
+    out: list[tuple[str, str, str]] = []
+    for p in session_files(root):
+        for is_sub, fp in files_of(p):
+            for ts in compaction_stamps(list(read_lines(fp))):
+                out.append(("subagents" if is_sub else "main", p.stem, ts))
+    return out
+
+
+def compaction_totals(root: Path, days: int | None, today: str | None = None) -> dict[str, object]:
+    """Events in the window (days=None: all time). Same events and same window rule as by_day."""
+    keys = set(window_keys(days, today)) if days is not None else None
+    ev = [e for e in compaction_events(root) if keys is None or e[2][:10] in keys]
+    per: dict[str, int] = {}
+    for _, sid, _ in ev:
+        per[sid] = per.get(sid, 0) + 1
+    return {"deduplicated_events": len(ev),
+            "by_side": {side: sum(1 for e in ev if e[0] == side) for side in ("main", "subagents")},
+            "per_session": dict(sorted(per.items()))}
+
+
 def by_day(root: Path, days: int, today: str | None = None) -> dict[str, dict[str, dict[str, int]]]:
     """Per UTC day: main and subagents -> messages, agent_calls, compactions, four token numbers."""
-    end = datetime.strptime(today, "%Y-%m-%d") if today else datetime.now(timezone.utc).replace(tzinfo=None)
-    keys = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days - 1, -1, -1)]
+    keys = window_keys(days, today)
     out = {k: {side: {"messages": 0, "agent_calls": 0, "compactions": 0, **blank()}
                for side in ("main", "subagents")} for k in keys}
     for p in session_files(root):
@@ -379,10 +407,10 @@ def by_day(root: Path, days: int, today: str | None = None) -> dict[str, dict[st
                 slot["agent_calls"] += len(m.agent_ids)
                 for k in TOKEN_KEYS:
                     slot[k] += m.usage[k]
-            for ts in compaction_stamps(rows):
-                slot = out.get(ts[:10], {}).get(side)
-                if slot is not None:
-                    slot["compactions"] += 1
+    for side, _, ts in compaction_events(root):
+        slot = out.get(ts[:10], {}).get(side)
+        if slot is not None:
+            slot["compactions"] += 1
     return out
 
 
@@ -597,42 +625,36 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--out")
-    ap.add_argument("--days", type=int, default=7, help="sessions: last-activity window")
+    ap.add_argument("--days", type=int, default=None,
+                    help="window in days: sessions/cost by last activity, by-day and compactions by event date (default 7; compactions: all time)")
     ap.add_argument("--all", action="store_true", help="sessions: ignore --days")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--fixtures", type=Path, default=Path(__file__).resolve().parent.parent / "tests/fixtures")
     a = ap.parse_args(argv)
+    days7 = a.days if a.days is not None else 7   # window default for every command except compactions
     if a.command == "sessions":
-        ss = select(a.root, None if a.all else a.days)
+        ss = select(a.root, None if a.all else days7)
         emit({"sessions": [session_json(s) for s in ss]}, a.out)
     elif a.command == "compactions":
         data: dict[str, object] = {}
         if a.self_test:
             data["self_test"] = self_test(a.fixtures)
-        per: dict[str, dict[str, int]] = {}
-        tot = Compactions()
-        for p in session_files(a.root):
-            c = count_compactions(read_lines(p))
-            per[p.stem] = {"boundaries": c.boundaries, "summaries": c.summaries, "events": c.events}
-            tot.boundaries += c.boundaries
-            tot.summaries += c.summaries
-            tot.events += c.events
-        data["real"] = {"boundary_markers": tot.boundaries, "summary_markers": tot.summaries,
-                        "deduplicated_events": tot.events,
-                        "dedupe_rule": "boundary opens event; next summary joins it; lone summary is its own event"}
-        data["per_session"] = per
+        data["window_days"] = None if a.all else a.days
+        data["files_read"] = files_read(a.root)
+        data["real"] = compaction_totals(a.root, None if a.all else a.days)
+        data["dedupe_rule"] = "boundary opens event; next summary joins it; lone summary is its own event; same events as by-day"
         emit(data, a.out)
     elif a.command == "cost":
         per_session: dict[str, object] = {}
         total: dict[str, dict[str, dict[str, int]]] = {}
         total_ex: Extras = {}
-        sel = select(a.root, None if a.all else a.days)
+        sel = select(a.root, None if a.all else days7)
         for sess in sel:
             c, ex = cost_session_ex(a.root / sess.path)
             per_session[sess.session_id] = {"tokens": c, "cache_read_share": cache_read_shares(c)}
             merge_cost(total, c)
             merge_extras(total_ex, ex)
-        emit({"window_days": None if a.all else a.days, "files_read": files_read(a.root, [a.root / x.path for x in sel]),
+        emit({"window_days": None if a.all else days7, "files_read": files_read(a.root, [a.root / x.path for x in sel]),
               "per_session": per_session,
               "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
               "total_dollars": dollars(total, total_ex)}, a.out)
@@ -655,7 +677,7 @@ def main(argv: list[str]) -> int:
             raise SystemExit("flip needs --task and --risk")
         emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
     elif a.command == "by-day":
-        emit({"files_read": files_read(a.root), "days": by_day(a.root, a.days)}, a.out)
+        emit({"files_read": files_read(a.root), "days": by_day(a.root, days7)}, a.out)
     else:
         tm = map_tasks(a.root)
         emit({"distinct_task_ids": len(tm),
