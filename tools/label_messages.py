@@ -77,15 +77,27 @@ def normalise(reply: str) -> str:
     return "unparsed"
 
 
-def ask(model: str, url: str, msg: Msg, keep_alive: str) -> tuple[str, float]:
-    prompt = f"{PROMPT}\n\n---\nafter: {msg.after[:170]}\nmessage: {msg.text[:700]}\n---\nLabel:"
+COT = ("First reason step by step in at most three short sentences: what did the assistant just do, what is the operator "
+       "doing in this message, which label fits. Then end with a last line of exactly 'Label: <label>'.")
+
+
+def final_label(reply: str, cot: bool) -> str:
+    if not cot:
+        return normalise(reply)
+    tail = reply.rsplit("Label:", 1)
+    return normalise(tail[1]) if len(tail) == 2 else "unparsed"
+
+
+def ask(model: str, url: str, msg: Msg, keep_alive: str, cot: bool = False) -> tuple[str, float]:
+    tail = "\nReasoning:" if cot else "\nLabel:"
+    prompt = f"{PROMPT}\n{COT if cot else ''}\n\n---\nafter: {msg.after[:170]}\nmessage: {msg.text[:700]}\n---{tail}"
     body = {"model": model, "prompt": prompt, "stream": False, "think": False, "keep_alive": keep_alive,
-            "options": {"num_predict": 12, "temperature": 0}}
+            "options": {"num_predict": 220 if cot else 12, "temperature": 0}}
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     t0 = time.time()
     raw = json.load(urllib.request.urlopen(req, timeout=300))
     reply = raw.get("response", "") if isinstance(raw, dict) else ""
-    return normalise(str(reply)), time.time() - t0
+    return final_label(str(reply), cot), time.time() - t0
 
 
 def main(argv: list[str]) -> int:
@@ -96,18 +108,20 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--model", default="gemma4:26b")
     ap.add_argument("--url", default="http://localhost:11434/api/generate")
     ap.add_argument("--keep-alive", default="10m")
+    ap.add_argument("--cot", action="store_true", help="reason in a few sentences before the label")
+    ap.add_argument("--every", type=int, default=1, help="label every Nth message (index %% N == 0)")
     a = ap.parse_args(argv)
     msgs = parse_messages(a.messages.read_text(encoding="utf-8"))
     done: set[int] = set()
     if a.out.exists():
         done = {int(json.loads(x)["index"]) for x in a.out.read_text().splitlines() if x.strip()}
-    todo = [m for m in msgs if m.index not in done]
+    todo = [m for m in msgs if m.index not in done and m.index % a.every == 0]
     if a.limit:
         todo = todo[: a.limit]
     t_all = time.time()
     with a.out.open("a", encoding="utf-8") as fh:
         for n, m in enumerate(todo, 1):
-            lab, secs = ask(a.model, a.url, m, a.keep_alive)
+            lab, secs = ask(a.model, a.url, m, a.keep_alive, a.cot)
             fh.write(json.dumps({"index": m.index, "date": m.date, "session": m.session, "label": lab,
                                  "secs": round(secs, 2), "model": a.model}) + "\n")
             fh.flush()
