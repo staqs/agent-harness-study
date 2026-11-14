@@ -9,11 +9,15 @@
 
 Reads the backup copy of the transcripts (read only). Local only. Counts only on stdout.
 
-LIMIT (read this): a transcript stores only what is NEW at each step (the typed text, tool
-results, attachments). It does NOT store the system prompt or the assembled request. So the
-input of a model-call span is the new inputs since the previous assistant message, plus the
-attribute context.prior_messages (how many model replies came before). Exact request bodies
-exist only live, with OTEL_LOG_RAW_API_BODIES, as a log event; Phoenix stores traces only.
+LIMIT (read this): a transcript stores only what is NEW at each step (the typed text, tool results,
+attachments). For most calls it does NOT store the system prompt or the assembled request, so the input of a
+model-call span is the new inputs since the previous assistant message, plus context.prior_messages
+(input.source = "rebuilt"). Newer transcripts also hold api-request, api-request-shape and api-request-blob
+records: for a call with such a record the span shows the exact request as stored (params, system and tool shape
+by path, the tail messages) and input.source = "exact". A request with no reply in the file gets its own span
+(request.no_reply). Reasoning: one native OpenInference "reasoning" content part per thinking block, and
+"(reasoning not stored: signature only)" when Claude Code stored no text. --reconcile counts all of this against
+the raw transcripts (counts only, nothing sent).
 
 TASK IDS ARE A HEURISTIC, NOT A FACT: transcripts record no task per message. Per user turn,
 task.ids = ids found by regex in the turn's typed text; if none, the last named id of an earlier
@@ -45,10 +49,10 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
 LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
@@ -128,6 +132,13 @@ class Stats:
     notices: int = 0  # background agent results (queued_command task-notification)
     attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
+    exact_requests: int = 0  # api-request records read
+    exact_attached: int = 0  # ... attached to the model call that answered them
+    exact_orphans: int = 0  # ... with no reply in the file: emitted as their own model-call span
+    exact_tail: Counter[str] = field(default_factory=Counter)  # tail entries by where the body came from
+    thinking_total: int = 0  # thinking blocks seen; each becomes one reasoning part in its model-call span
+    thinking_text: int = 0  # ... with text
+    thinking_empty: int = 0  # ... signature only (Claude Code stored no text)
 
 
 def mask_text(text: str, stats: Stats) -> str:
@@ -154,6 +165,7 @@ class Cfg:
     image_dir: Path = IMAGE_DIR
     write_images: bool = False  # off in --dry-run: decoding is counted, nothing is written
     inline_kb: int = 300
+    final: bool = False  # the file is finished (reconcile, or quiet for 10 min): a trailing request with no reply is a lost call
 
 
 @dataclass
@@ -235,6 +247,7 @@ SYSTEM_TYPES = {
 TOOL_HOOK_TYPES = {"file", "edited_text_file", "hook_success", "hook_additional_context", "hook_system_message",
                    "hook_non_blocking_error", "async_hook_response"}
 SHORT_LINE = 200
+NO_REASONING = "(reasoning not stored: signature only)"
 
 
 def attachment_class(t: str) -> str:
@@ -278,6 +291,24 @@ class ToolRes:
 
 
 @dataclass
+class TailMsg:
+    role: str
+    source: str  # blob (api-request-blob record), transcript (an earlier record of the file) or unresolved
+    hash: str
+    txt: Txt
+
+
+@dataclass
+class Exact:
+    """The request as the transcript stored it: head = params, shape (system and tools), keep, cache control."""
+    ref: str
+    query_source: str
+    head: Txt
+    tail: list[TailMsg]
+    shape_hash: str = ""
+
+
+@dataclass
 class Msg:
     mid: str
     model: str
@@ -292,6 +323,10 @@ class Msg:
     end: int = 0
     last_ts: int = 0
     finished: bool = False  # a later record exists in the file
+    think_keys: set[str] = field(default_factory=set)  # thinking blocks already taken (text and signature)
+    req_ref: str = ""  # requestRef of the assistant record = id of its api-request record
+    exact: Exact | None = None
+    no_reply: bool = False  # an api-request record whose model call has no assistant message in the file
 
 
 @dataclass
@@ -417,6 +452,133 @@ def attachment_text(a: dict[str, object]) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- the exact request (api-request* records)
+
+EXACT_TYPES = ("api-request", "api-request-shape", "api-request-blob")
+REQ_LINE = re.compile(r'\{"type":\s*"api-request')
+
+
+def message_hash(role: str, content: object) -> str:
+    """How Claude Code names a stored message: sha256 of the canonical JSON of {role, content}
+    (checked 2026-11-14 against api-request-blob records: a blob's own hash equals this)."""
+    raw = json.dumps({"role": role, "content": content}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def content_text(content: object) -> str:
+    """A stored message body as plain text: text blocks as they are, other blocks as one labelled line."""
+    if isinstance(content, str):
+        return content
+    out: list[str] = []
+    for b in as_list(content):
+        bd = as_dict(b)
+        bt = as_str(bd.get("type"))
+        if bt == "text":
+            out.append(as_str(bd.get("text")))
+        elif bt == "tool_use":
+            out.append(f"[tool_use {as_str(bd.get('name'))} {as_str(bd.get('id'))}] {json.dumps(bd.get('input'), ensure_ascii=False, default=str)}")
+        elif bt == "tool_result":
+            out.append(f"[tool_result {as_str(bd.get('tool_use_id'))}] {content_text(bd.get('content'))}")
+        elif bt == "thinking":
+            out.append(f"[thinking] {as_str(bd.get('thinking')) or '(signature only)'}")
+        elif bt == "image":
+            out.append("[image]")
+        else:
+            out.append(f"[{bt or 'block'}] {json.dumps(bd, ensure_ascii=False, default=str)}")
+    return "\n".join(out)
+
+
+def write_text(cfg: Cfg, path: Path, text: str) -> bool:
+    """Save text (already masked) under text_dir, mode 700 directories; same size means already saved."""
+    if not cfg.write_images:
+        return False
+    try:
+        for d in (cfg.text_dir, path.parent):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            d.chmod(0o700)
+        data = text.encode("utf-8")
+        if not (path.is_file() and path.stat().st_size == len(data)):
+            path.write_bytes(data)
+        return True
+    except OSError:
+        return False
+
+
+def shape_summary(cfg: Cfg, stats: Stats, shape_hash: str, shape: dict[str, object]) -> str:
+    """One short block for the span; the full system text and the full tool definitions go to files."""
+    if not shape:
+        return f"shape {shape_hash}: not stored in this file"
+    system = [as_dict(x) for x in as_list(shape.get("system"))]
+    system_text = "\n\n".join(as_str(x.get("text")) or json.dumps(x, ensure_ascii=False) for x in system)
+    tools = as_list(shape.get("tools"))
+    names = ", ".join(as_str(as_dict(t).get("name")) or "?" for t in tools)
+    tools_json = json.dumps(tools, ensure_ascii=False, indent=1, default=str)
+    if cfg.mask:
+        system_text, tools_json = mask_text(system_text, stats), mask_text(tools_json, stats)
+    sp = cfg.text_dir / "_shapes" / f"{safe(shape_hash)}-system.txt"
+    tp = cfg.text_dir / "_shapes" / f"{safe(shape_hash)}-tools.json"
+    ok = write_text(cfg, sp, system_text) and write_text(cfg, tp, tools_json)
+    where_s = f"full text in {sp}" if ok else "full text not saved"
+    where_t = f"full definitions in {tp}" if ok else "full definitions not saved"
+    return (f"shape {shape_hash}: system {len(system)} block(s), {len(system_text)} chars, {where_s}; "
+            f"tools {len(tools)}: {names}, {where_t}")
+
+
+def build_exact(cfg: Cfg, stats: Stats, w: Callable[[str], str], row: dict[str, object], shapes: dict[str, dict[str, object]],
+                blobs: dict[str, dict[str, object]], hist: dict[str, tuple[str, object]],
+                shape_lines: dict[str, str]) -> Exact:
+    ref = as_str(row.get("id"))
+    sh = as_str(row.get("shapeHash"))
+    if sh not in shape_lines:
+        shape_lines[sh] = shape_summary(cfg, stats, sh, shapes.get(sh, {}))
+    tail_hashes = [as_str(h) for h in as_list(row.get("tail"))]
+    head_text = "\n".join([
+        f"exact request {ref}",
+        f"query source: {as_str(row.get('querySource'))}; model: {as_str(as_dict(row.get('params')).get('model'))}",
+        f"params: {json.dumps(row.get('params'), ensure_ascii=False, default=str)}",
+        shape_lines[sh],
+        f"keep: {as_int(row.get('keep'))} message(s) before the tail (not repeated here)",
+        f"cache control: {json.dumps(row.get('cacheControl'), ensure_ascii=False, default=str)}",
+        f"request digest: {as_str(row.get('requestDigest'))}",
+        f"tail: {len(tail_hashes)} message(s), shown as the messages that follow",
+    ])
+    tail: list[TailMsg] = []
+    for i, h in enumerate(tail_hashes):
+        blob = as_dict(blobs.get(h)) if h in blobs else None
+        if blob is not None:
+            src, role, content = "blob", as_str(as_dict(blob.get("message")).get("role")), as_dict(blob.get("message")).get("content")
+        elif h in hist:
+            src, (role, content) = "transcript", hist[h]
+        else:
+            src, role, content = "unresolved", "user", None
+        stats.exact_tail[src] += 1
+        if src == "unresolved":
+            tail.append(TailMsg(role, src, h, Txt(f"(message body not stored anywhere in the transcript; hash {h})", 0)))
+        else:
+            tail.append(TailMsg(role, src, h, clip(cfg, stats, content_text(content), w(f"{ref}-tail{i}"))))
+    return Exact(ref, as_str(row.get("querySource")), clip(cfg, stats, head_text, w(f"{ref}-head")), tail, sh)
+
+
+def history_index(hist: list[tuple[str, str, object]]) -> dict[str, tuple[str, object]]:
+    """hash -> (role, content) for the messages of the transcript itself. An assistant message is written
+    as several records (one block each) under one message.id, so each growing state is indexed, with and
+    without thinking blocks; a plain string body is also indexed in its one-text-block form."""
+    idx: dict[str, tuple[str, object]] = {}
+    grown: dict[str, list[object]] = {}
+    for role, mid, content in hist:
+        idx[message_hash(role, content)] = (role, content)
+        if isinstance(content, str):
+            blk: list[object] = [{"type": "text", "text": content}]
+            idx[message_hash(role, blk)] = (role, blk)
+        if role == "assistant" and isinstance(content, list):
+            acc = grown.setdefault(mid, [])
+            acc.extend(content)
+            idx[message_hash(role, acc)] = (role, list(acc))
+            plain = [x for x in acc if as_dict(x).get("type") != "thinking"]
+            idx[message_hash(role, plain)] = (role, plain)
+    return idx
+
+
 def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed:
     p = Parsed(session_id=session_id)
     stamps: list[int] = []  # one per timestamped record; a message ends at the NEXT record
@@ -425,6 +587,11 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
     pending: list[Inp] = []
     turn: Turn | None = None
     prior = 0
+    reqs: dict[str, tuple[dict[str, object], int, int, Turn | None]] = {}  # api-request id -> (row, ts, pos, turn then)
+    shapes: dict[str, dict[str, object]] = {}
+    blobs: dict[str, dict[str, object]] = {}
+    hist: list[tuple[str, str, object]] = []  # (role, message id, content) of every user and assistant record
+    last_asst = -1  # position of the newest assistant record
 
     def w(name: str) -> str:
         return f"{safe(session_id)}/{safe(name)}"
@@ -439,9 +606,18 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         p.branch = p.branch or as_str(r.get("gitBranch"))
         p.cwd = p.cwd or as_str(r.get("cwd"))
         typ = as_str(r.get("type"))
-        if typ not in ("attachment", "user", "assistant"):
+        if typ not in ("attachment", "user", "assistant") and typ not in EXACT_TYPES:
             stats.skipped[f"record:{typ or 'none'}"] += 1
-        if typ == "attachment":
+        if typ == "api-request":
+            rid = as_str(r.get("id"))
+            if rid:
+                stats.exact_requests += 1
+                reqs[rid] = (r, ts, pos, turn)
+        elif typ == "api-request-shape":
+            shapes[as_str(r.get("shapeHash"))] = as_dict(r.get("shape"))
+        elif typ == "api-request-blob":
+            blobs[as_str(r.get("hash"))] = r
+        elif typ == "attachment":
             a = as_dict(r.get("attachment"))
             label = as_str(a.get("type")) or "attachment"
             cls = attachment_class(label)
@@ -471,6 +647,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                                    clip_short(cfg, stats, attachment_text(a), w(f"{uid}-attachment")), kind="system_injected"))
         elif typ == "user":
             content = as_dict(r.get("message")).get("content")
+            hist.append((as_str(as_dict(r.get("message")).get("role")) or "user", "", content))
             blocks = as_list(content)
             for b in blocks:
                 if as_dict(b).get("type") not in ("text", "tool_result", "image"):
@@ -505,6 +682,9 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         elif typ == "assistant":
             m = as_dict(r.get("message"))
             mid = as_str(m.get("id")) or as_str(r.get("uuid"))
+            last_asst = pos
+            if "content" in m:
+                hist.append(("assistant", mid, m.get("content")))
             usage = as_dict(m.get("usage"))
             cc = as_dict(usage.get("cache_creation"))
             u = {
@@ -533,6 +713,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                 msg.usage = u  # identical usage on every line; the last line wins
                 msg.last_pos = pos
             msg.last_ts = ts or msg.last_ts
+            msg.req_ref = msg.req_ref or as_str(r.get("requestRef"))
             for b in as_list(m.get("content")):
                 bd = as_dict(b)
                 bt = as_str(bd.get("type"))
@@ -540,6 +721,13 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                     msg.texts.append(clip(cfg, stats, as_str(bd.get("text")), w(f"{mid}-text{len(msg.texts)}")))
                 elif bt == "thinking":
                     s = as_str(bd.get("thinking"))
+                    tkey = hashlib.sha256(f"{s}\x00{as_str(bd.get('signature'))}".encode("utf-8", "surrogatepass")).hexdigest()
+                    if tkey in msg.think_keys:
+                        continue  # DEDUPE RULE: the same block written on two lines of one message counts once
+                    msg.think_keys.add(tkey)
+                    stats.thinking_total += 1
+                    stats.thinking_text += 1 if s else 0
+                    stats.thinking_empty += 0 if s else 1
                     msg.thinking.append(clip(cfg, stats, s, w(f"{mid}-thinking{len(msg.thinking)}")) if s else None)
                 elif bt == "tool_use":
                     tid = as_str(bd.get("id"))
@@ -548,6 +736,8 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                         msg.tools.append(ToolUse(tid, as_str(bd.get("name")), clip(cfg, stats, args, w(f"{tid}-input"))))
                 else:
                     stats.skipped[f"block:{bt or 'none'}"] += 1
+    if reqs:
+        attach_exact(p, cfg, stats, w, msgs, reqs, shapes, blobs, hist, last_asst)
     prev_end = 0
     for t in p.turns:
         for m in t.msgs:
@@ -565,6 +755,41 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         t.idle_ms = max(0, (t.start - prev_end) // 1_000_000) if prev_end else 0
         prev_end = t.end
     return assign_tasks(p, "", "")
+
+
+def attach_exact(p: Parsed, cfg: Cfg, stats: Stats, w: Callable[[str], str], msgs: dict[str, Msg],
+                 reqs: dict[str, tuple[dict[str, object], int, int, Turn | None]], shapes: dict[str, dict[str, object]],
+                 blobs: dict[str, dict[str, object]], hist: list[tuple[str, str, object]], last_asst: int) -> None:
+    """Join api-request records to the model call that answered them (assistant.requestRef == api-request.id).
+    A request with no answer in the file becomes its own model-call span (no reply stored): none is dropped.
+    While a file is live, a request is only called unanswered once a LATER assistant record exists (the reply
+    of a request that was just written comes after a few other records); a trailing one waits until cfg.final."""
+    idx = history_index(hist)
+    shape_lines: dict[str, str] = {}
+    by_ref: dict[str, list[Msg]] = {}
+    for m in msgs.values():
+        if m.req_ref:
+            by_ref.setdefault(m.req_ref, []).append(m)
+    for rid, (row, ts, pos, rturn) in reqs.items():
+        ex = build_exact(cfg, stats, w, row, shapes, blobs, idx, shape_lines)
+        if rid in by_ref:
+            for m in by_ref[rid]:
+                m.exact = ex
+            stats.exact_attached += 1
+            continue
+        if not (last_asst > pos or cfg.final):
+            continue  # the reply may still be coming; it is joined (or emitted) on a later read
+        turn = rturn or (p.turns[0] if p.turns else None)
+        if turn is None:
+            turn = Turn(ts, ts, Txt("(no typed prompt)", 0), [], key="turn:implicit")
+            p.turns.append(turn)
+            stats.turns += 1
+        zero = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "cc5m": 0, "cc1h": 0}
+        model = as_str(as_dict(row.get("params")).get("model")) or "unknown"
+        o = Msg(f"req:{rid}", model, ts, pos, zero, last_ts=ts, no_reply=True, exact=ex, req_ref=rid)
+        turn.msgs.append(o)
+        turn.msgs.sort(key=lambda x: x.start)
+        stats.exact_orphans += 1
 
 
 def assign_tasks(p: Parsed, seed: str, seed_source: str) -> Parsed:
@@ -641,6 +866,28 @@ def tag(i: Inp) -> str:
     return f"{i.kind} · {i.label}" if i.kind else i.label
 
 
+def add_exact_input(a: dict[str, AttrVal], ex: Exact) -> None:
+    """Input side of a model call whose request the transcript stored: the head as a system message, then the
+    tail messages with their own roles. Each tail message says where its body came from."""
+    a["input.exact.ref"] = ex.ref
+    a["input.exact.query_source"] = ex.query_source
+    a["input.exact.tail_total"] = len(ex.tail)
+    a["input.exact.shape_hash"] = ex.shape_hash
+    a["input.exact.tail_hashes"] = ",".join(x.hash for x in ex.tail)
+    a["input.exact.tail_sources"] = ",".join(x.source for x in ex.tail)
+    for src in ("blob", "transcript", "unresolved"):
+        a[f"input.exact.tail_{src}"] = sum(1 for x in ex.tail if x.source == src)
+    a["llm.input_messages.0.message.role"] = "system"
+    a["llm.input_messages.0.message.content"] = ex.head.text
+    shown = [f"[exact request]\n{ex.head.text}"]
+    for i, tm in enumerate(ex.tail[: MAX_MSGS - 1], start=1):
+        label = f"[tail {i} of {len(ex.tail)} · {tm.source}] {tm.txt.text}"
+        a[f"llm.input_messages.{i}.message.role"] = tm.role
+        a[f"llm.input_messages.{i}.message.content"] = label
+        shown.append(f"[{tm.role}] {label}")
+    a["input.value"] = "\n\n".join(shown)
+
+
 def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     u = m.usage
     prompt = u["input"] + u["cache_read"] + u["cache_creation"]
@@ -671,7 +918,10 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
         "context.system_injected_inputs": sum(1 for i in m.inputs if i.kind == "system_injected"),
     }
     a.update(task_attrs(t))
-    for i, inp in enumerate(m.inputs[:MAX_MSGS]):
+    if m.exact:
+        add_exact_input(a, m.exact)
+    a["input.source"] = "exact" if m.exact else "rebuilt"
+    for i, inp in enumerate([] if m.exact else m.inputs[:MAX_MSGS]):
         base = f"llm.input_messages.{i}.message"
         a[f"{base}.role"] = inp.role
         if inp.images:
@@ -684,10 +934,29 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
                 a[f"{base}.contents.{n}.message_content.image.image.url"] = img.data_uri or f"file://{img.path}"
         else:
             a[f"{base}.content"] = f"[{tag(inp)}] {inp.txt.text}"
-    a["input.value"] = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
+    rebuilt = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
+    if m.exact:
+        a["input.rebuilt_value"] = rebuilt  # what the transcript's new records add; kept next to the exact request
+    else:
+        a["input.value"] = rebuilt
     reply = "\n".join(x.text for x in m.texts)
-    a["llm.output_messages.0.message.role"] = "assistant"
-    a["llm.output_messages.0.message.content"] = reply
+    if m.no_reply:
+        a["request.no_reply"] = True
+        reply = "(no reply stored: the transcript has this request and no assistant message for it)"
+    o = "llm.output_messages.0.message"
+    a[f"{o}.role"] = "assistant"
+    # Reasoning is one native OpenInference "reasoning" content part per thinking block (Phoenix draws it as a
+    # collapsible "Reasoning" section; checked 2026-11-14, a custom attribute is not drawn). No thinking block:
+    # the plain .content form. OpenInference allows one form or the other per message.
+    out_parts = [("reasoning", x.text if x else NO_REASONING) for x in m.thinking]
+    if out_parts:
+        if reply:
+            out_parts.append(("text", reply))
+        for k, (ptype, ptext) in enumerate(out_parts):
+            a[f"{o}.contents.{k}.message_content.type"] = ptype
+            a[f"{o}.contents.{k}.message_content.text"] = ptext
+    else:
+        a[f"{o}.content"] = reply
     for j, tu in enumerate(m.tools[:MAX_MSGS]):
         base = f"llm.output_messages.0.message.tool_calls.{j}.tool_call"
         a[f"{base}.id"] = tu.id
@@ -696,6 +965,8 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     calls = "\n".join(f"{tu.name}({tu.args.text})" for tu in m.tools)
     a["output.value"] = (reply + ("\n" if reply and calls else "") + calls) or "(empty)"
     a["thinking.blocks"] = len(m.thinking)
+    a["thinking.with_text"] = sum(1 for x in m.thinking if x)
+    a["thinking.empty"] = sum(1 for x in m.thinking if not x)
     a["thinking.value"] = "\n".join(x.text for x in m.thinking if x) if any(m.thinking) else "(not stored by Claude Code)"
     return a
 
@@ -925,7 +1196,7 @@ SEND_PAUSE = 0.15  # seconds after each successful POST
 BACKOFF = (5, 15, 45)  # seconds after a failed POST (on top of the exporter's own retries)
 
 
-def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000) -> int:
+def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000, project: str = PROJECT) -> int:
     """Send spans (one trace per file, deterministic ids). Returns spans the exporter reported as sent."""
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -957,7 +1228,7 @@ def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000
                 time.sleep(wait)
             return SpanExportResult.FAILURE
 
-    provider = TracerProvider(resource=Resource.create({"openinference.project.name": PROJECT, "service.name": PROJECT}),
+    provider = TracerProvider(resource=Resource.create({"openinference.project.name": project, "service.name": project}),
                               span_limits=SpanLimits(max_span_attributes=100_000), id_generator=Fixed())
     provider.add_span_processor(BatchSpanProcessor(Retrying(endpoint=endpoint), max_queue_size=8192, max_export_batch_size=SEND_BATCH))
     tracer = provider.get_tracer("backfill_phoenix")
@@ -1012,12 +1283,12 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
             continue
         prog = Progress() if a.force else progress_of(rec)
         st = Stats()
-        fp = build_parts(job, cfg, st, task_map)
+        fp = build_parts(job, replace(cfg, final=now_ns - job.path.stat().st_mtime_ns >= 600 * 10**9), st, task_map)
         flat = fp.flat()
         chosen, new = select(fp, prog, now_ns, int(a.settle_seconds * 1e9))
         sent = 0
         if not a.dry_run:
-            sent = send(job.rel, chosen, a.endpoint) if chosen else 0
+            sent = send(job.rel, chosen, a.endpoint, project=a.project) if chosen else 0
             if sent == len(chosen):
                 complete = new.msgs == sum(len(t.msgs) for t in fp.turns) and new.turns == len(fp.turns)
                 files[job.rel] = {"complete": complete, "size": size, "sha": fingerprint(job.path), "root": new.root,
@@ -1046,6 +1317,13 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.midturn += st.midturn
         tot.stats.notices += st.notices
         tot.stats.shortened += st.shortened
+        tot.stats.exact_requests += st.exact_requests
+        tot.stats.exact_attached += st.exact_attached
+        tot.stats.exact_orphans += st.exact_orphans
+        tot.stats.exact_tail.update(st.exact_tail)
+        tot.stats.thinking_total += st.thinking_total
+        tot.stats.thinking_text += st.thinking_text
+        tot.stats.thinking_empty += st.thinking_empty
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -1070,6 +1348,9 @@ def print_totals(tot: Totals) -> None:
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
     print(f"ATTACHMENT type|class counts={dict(s.attach.most_common())}")
     print(f"OWNER mid-turn messages rendered as turns={s.midturn}; agent results rendered={s.notices}; system lines shortened (full text in files)={s.shortened}")
+    print(f"EXACT requests={s.exact_requests} attached_to_a_call={s.exact_attached} no_reply_spans={s.exact_orphans} "
+          f"tail_entries_by_source={dict(s.exact_tail)}")
+    print(f"THINKING blocks total={s.thinking_total} with_text={s.thinking_text} empty_signature_only={s.thinking_empty}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
     if n:
@@ -1079,12 +1360,192 @@ def print_totals(tot: Totals) -> None:
             print(f"  {tid} sessions={len(tot.task_sessions[tid])} turns={tot.task_turns[tid]} calls={calls}")
 
 
+# ---------------------------------------------------------------- --reconcile: prove nothing was dropped
+# Counts only. Two independent readings of the same files: a raw scan of the lines (no parse_session) and the
+# attributes of the spans the tool would send. Any difference is a failure (exit 1).
+
+
+@dataclass
+class Counts:
+    think_total: int = 0
+    think_text: int = 0
+    think_empty: int = 0
+    refs: set[str] = field(default_factory=set)  # api-request ids
+    blobs: set[str] = field(default_factory=set)  # api-request-blob hashes
+    shapes: set[str] = field(default_factory=set)  # api-request-shape hashes
+    sessions: set[str] = field(default_factory=set)  # sessions with any api-request* record
+    files: int = 0  # files with any api-request* record
+    tail: Counter[str] = field(default_factory=Counter)
+    cut_without_pointer: int = 0
+
+
+def scan_raw(path: Path, c: Counts, session_id: str) -> None:
+    """Count straight from the lines. A thinking block repeated on two lines of one message counts once."""
+    seen: set[tuple[str, str]] = set()
+    any_req = False
+    for line in path.open(encoding="utf-8", errors="replace"):
+        if '"thinking"' in line:
+            try:
+                row = as_dict(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+            if row.get("type") == "assistant":
+                m = as_dict(row.get("message"))
+                for b in as_list(m.get("content")):
+                    bd = as_dict(b)
+                    if bd.get("type") != "thinking":
+                        continue
+                    key = (as_str(m.get("id")) or as_str(row.get("uuid")), json.dumps(bd, sort_keys=True))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    c.think_total += 1
+                    c.think_text += 1 if as_str(bd.get("thinking")) else 0
+                    c.think_empty += 0 if as_str(bd.get("thinking")) else 1
+        if REQ_LINE.match(line):
+            try:
+                row = as_dict(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+            t = row.get("type")
+            any_req = True
+            if t == "api-request":
+                c.refs.add(as_str(row.get("id")))
+            elif t == "api-request-blob":
+                c.blobs.add(as_str(row.get("hash")))
+            elif t == "api-request-shape":
+                c.shapes.add(as_str(row.get("shapeHash")))
+    if any_req:
+        c.files += 1
+        c.sessions.add(session_id)
+
+
+def count_emitted(c: Counts, attrs: dict[str, AttrVal], session_id: str = "") -> None:
+    """Count from one span's attributes (a planned span, or a span read back from Phoenix)."""
+    saw_exact = False
+    for k, v in attrs.items():
+        if k.startswith("llm.output_messages.0.message.contents.") and k.endswith(".message_content.type") and v == "reasoning":
+            txt = attrs.get(k.replace(".type", ".text"))
+            c.think_total += 1
+            if txt == NO_REASONING:
+                c.think_empty += 1
+            else:
+                c.think_text += 1
+        if isinstance(v, str) and "…[+" in v and "full text" not in v:
+            c.cut_without_pointer += 1
+    if attrs.get("input.source") == "exact":
+        saw_exact = True
+        c.refs.add(str(attrs.get("input.exact.ref", "")))
+        c.shapes.add(str(attrs.get("input.exact.shape_hash", "")))
+        hashes = str(attrs.get("input.exact.tail_hashes", "")).split(",") if attrs.get("input.exact.tail_hashes") else []
+        sources = str(attrs.get("input.exact.tail_sources", "")).split(",") if attrs.get("input.exact.tail_sources") else []
+        for h, src in zip(hashes, sources):
+            c.tail[src] += 1
+            if src == "blob":
+                c.blobs.add(h)
+    if saw_exact:
+        c.sessions.add(session_id or str(attrs.get("session.id", "")))
+
+
+def compare(label: str, raw: int, emit: int, diffs: list[str]) -> None:
+    ok = raw == emit
+    print(f"  {label}: transcript={raw} would_emit={emit} {'OK' if ok else 'DIFF'}")
+    if not ok:
+        diffs.append(label)
+
+
+def reconcile_report(raw: Counts, emit: Counts) -> list[str]:
+    diffs: list[str] = []
+    compare("thinking blocks total", raw.think_total, emit.think_total, diffs)
+    compare("thinking blocks with text", raw.think_text, emit.think_text, diffs)
+    compare("thinking blocks empty (signature only)", raw.think_empty, emit.think_empty, diffs)
+    compare("api-request records (distinct id)", len(raw.refs), len(emit.refs), diffs)
+    compare("api-request-shape records (distinct hash)", len(raw.shapes), len(emit.shapes), diffs)
+    compare("api-request-blob records (distinct hash)", len(raw.blobs), len(emit.blobs), diffs)
+    compare("sessions with api-request* records", len(raw.sessions), len(emit.sessions), diffs)
+    if emit.cut_without_pointer:
+        print(f"  cut text without a pointer: {emit.cut_without_pointer} DIFF")
+        diffs.append("cut text without pointer")
+    return diffs
+
+
+def rest_spans(endpoint: str, project: str) -> Iterator[dict[str, object]]:
+    from urllib.error import HTTPError
+    from urllib.parse import quote
+    from urllib.request import urlopen
+    base = endpoint.split("/v1/traces")[0]
+    cursor = ""
+    while True:
+        url = f"{base}/v1/projects/{quote(project)}/spans?limit=500" + (f"&cursor={quote(cursor)}" if cursor else "")
+        body = ""
+        for wait in (0, *BACKOFF):
+            time.sleep(wait)
+            try:
+                body = urlopen(url, timeout=60).read().decode("utf-8")
+                break
+            except HTTPError as e:
+                if e.code != 503:
+                    raise
+        d = as_dict(json.loads(body)) if body else {}
+        for sp in as_list(d.get("data")):
+            yield as_dict(sp)
+        cursor = as_str(d.get("next_cursor"))
+        if not cursor:
+            return
+
+
+def count_phoenix(spans: Iterable[dict[str, object]], sessions: set[str]) -> tuple[Counts, int]:
+    """Count the model-call spans Phoenix holds for these sessions. The REST span has the kind as its own
+    field (span_kind), not inside attributes."""
+    ph, n = Counts(), 0
+    for sp in spans:
+        at = {k: v for k, v in as_dict(sp.get("attributes")).items() if isinstance(v, (str, int, float, bool))}
+        if as_str(at.get("session.id")) in sessions and as_str(sp.get("span_kind")) == "LLM":
+            n += 1
+            count_emitted(ph, at)
+    return ph, n
+
+
+def run_reconcile(a: argparse.Namespace, cfg: Cfg) -> int:
+    """Dry run over every transcript under --root (subagent files included): sends and writes nothing."""
+    jobs = find_jobs(a.root, a.session, not a.no_subagents, a.subagents_only)
+    if a.limit:
+        jobs = jobs[: a.limit]
+    raw, emit = Counts(), Counts()
+    st = Stats()
+    task_map: dict[str, str] = {}
+    sessions: set[str] = set()
+    for job in jobs:
+        sessions.add(job.session_id)
+        scan_raw(job.path, raw, job.session_id)
+        fp = build_parts(job, cfg, st, task_map)
+        for sp in fp.flat():
+            if sp.kind == "LLM":
+                count_emitted(emit, sp.attrs, job.session_id)
+            else:
+                for v in sp.attrs.values():
+                    if isinstance(v, str) and "…[+" in v and "full text" not in v:
+                        emit.cut_without_pointer += 1
+    print(f"RECONCILE files={len(jobs)} sessions={len(sessions)} (dry run, nothing sent or written)")
+    diffs = reconcile_report(raw, emit)
+    print(f"  exact requests: attached to a call={st.exact_attached} own no-reply span={st.exact_orphans}; "
+          f"tail entries by source={dict(emit.tail)}; thinking lines repeated and counted once are not in either number")
+    print(f"  files with api-request* records={raw.files}; cut fields={st.truncated}, shortened={st.shortened}")
+    if a.verify_phoenix:
+        ph, n = count_phoenix(rest_spans(a.endpoint, a.verify_phoenix), sessions)
+        print(f"PHOENIX project={a.verify_phoenix} model-call spans of these sessions={n}")
+        diffs += ["phoenix:" + d for d in reconcile_report(emit, ph)]
+    print("RESULT " + ("OK: every count equal" if not diffs else f"FAIL: {diffs}"))
+    return 1 if diffs else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="Keep the backup fresh without deleting: rsync -a <live>/ ~/Documents/agent-logs/claude-transcripts/ "
                                         "(or pass --sync-backup --live-root <live>). --root may be the live folder (read only).")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    ap.add_argument("--project", default=PROJECT, help="Phoenix project name (use a scratch name for tests)")
     ap.add_argument("--state", type=Path, default=DEFAULT_STATE)
     ap.add_argument("--session", action="append", default=[], help="session id prefix (repeatable)")
     ap.add_argument("--limit", type=int, default=0)
@@ -1103,9 +1564,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--image-inline-kb", type=int, default=300, help="images up to this size go into the span as a data URI; larger ones keep the file path")
     ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
     ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
+    ap.add_argument("--reconcile", action="store_true", help="dry run over all transcripts: count what is in them against what would be sent, counts only")
+    ap.add_argument("--verify-phoenix", default="", metavar="PROJECT", help="with --reconcile: also read this project back through REST and compare")
     a = ap.parse_args(argv)
     cfg = Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
               write_images=not a.dry_run, inline_kb=a.image_inline_kb)
+    if a.reconcile:
+        return run_reconcile(a, Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
+                                    write_images=False, inline_kb=a.image_inline_kb, final=True))
     files, task_map = load_state(a.state)
     logging.getLogger("opentelemetry").addHandler(Count503())
     while True:
