@@ -472,28 +472,67 @@ def earlier_mentions(root: Path, task: str, before: str) -> tuple[int, str]:
 
 
 BRANCH_MARKERS = ("git worktree add", "git checkout -b", "git switch -c", "wt.sh", "just worktree-up")
+HEREDOC_RE = re.compile(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1")
+QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
 
 
-def evidence_kind(name: str, inp: dict[str, object]) -> str:
-    """Kind of work-start evidence one tool call is, or "" if it is none."""
-    if name == "Agent":
-        if as_str(inp.get("model")) == "sonnet" or as_str(inp.get("subagent_type")) == "worktree-builder":
-            return "builder dispatch"
-        return ""
-    if name == "Bash":
-        cmd = as_str(inp.get("command"))
-        if "harness_log.py flip" in cmd:
-            return ""
-        if any(m in cmd for m in BRANCH_MARKERS):
+def logical_lines(cmd: str) -> list[str]:
+    """Shell command lines outside heredoc bodies; backslash continuations joined. The heredoc start line is kept."""
+    out: list[str] = []
+    ends: list[str] = []
+    for line in cmd.replace("\\\n", " ").split("\n"):
+        if ends:
+            if line.strip() == ends[0]:
+                ends.pop(0)
+            continue
+        out.append(line)
+        ends = [m.group(2) for m in HEREDOC_RE.finditer(line)]
+    return out
+
+
+def id_forms_re(task: str) -> re.Pattern[str]:
+    """The id as written, with dots as dashes, with dots and dashes removed, or phase plus item number (lowercase), not followed by more id digits."""
+    t = task.lower()
+    forms = {t, t.replace(".", "-"), t.replace(".", "").replace("-", ""),
+             re.split(r"[-.]", t)[0] + re.split(r"[-.]", t)[-1]}   # p2581 for task: phase plus item number
+    alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+    return re.compile(rf"(?<![a-z0-9])(?:{alt})(?!\d)(?!\.\d)(?!-\d)")
+
+
+def bash_kind(cmd: str, task: str) -> str:
+    """Kind of work-start evidence in one Bash command, or "". The command word must sit outside quotes, on the same
+    line as the id, and outside any heredoc body."""
+    idre = id_forms_re(task)
+    for line in logical_lines(cmd):
+        if "harness_log.py flip" in line or not idre.search(line.lower()):
+            continue
+        bare = QUOTED_RE.sub("", line)
+        if any(m in bare for m in BRANCH_MARKERS):
             return "worktree or branch"
-        if "gh pr create" in cmd:
+        if "gh pr create" in bare:
             return "pr create"
     return ""
 
 
+def agent_is_builder_brief(inp: dict[str, object], task: str) -> bool:
+    """A builder brief: model sonnet or worktree-builder, AND the anchor `Board task <ID>` in the prompt."""
+    if as_str(inp.get("model")) != "sonnet" and as_str(inp.get("subagent_type")) != "worktree-builder":
+        return False
+    return re.search(rf"Board task {re.escape(task)}(?![\d])(?!\.\d)", as_str(inp.get("prompt"))) is not None
+
+
+def evidence_kind(name: str, inp: dict[str, object], task: str) -> str:
+    """Kind of work-start evidence one tool call is for `task`, or "" if it is none."""
+    if name == "Agent":
+        return "builder dispatch" if agent_is_builder_brief(inp, task) else ""
+    if name == "Bash":
+        return bash_kind(as_str(inp.get("command")), task)
+    return ""
+
+
 def work_started_evidence(root: Path, task: str, before: str) -> list[tuple[str, str]]:
-    """(kind, timestamp) of tool calls before `before` that show work on `task` started: a builder dispatch, a worktree or
-    branch creation, or a `gh pr create`, each naming the id exactly. Main, subagent and workflow files; one entry per
+    """(kind, timestamp) of tool calls before `before` that show work on `task` started: a builder brief (`Board task <ID>`),
+    a worktree or branch creation, or a `gh pr create`, each naming the id (or its flat branch form) on a real command line. Main, subagent and workflow files; one entry per
     tool_use id. Kinds and times only, never record text."""
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
@@ -511,8 +550,8 @@ def work_started_evidence(root: Path, task: str, before: str) -> list[tuple[str,
                     if tid in seen:
                         continue
                     inp = as_dict(bd.get("input"))
-                    kind = evidence_kind(as_str(bd.get("name")), inp)
-                    if kind and task in TASK_RE.findall(json.dumps(inp)):
+                    kind = evidence_kind(as_str(bd.get("name")), inp, task)
+                    if kind:
                         if tid:
                             seen.add(tid)
                         out.append((kind, ts))
