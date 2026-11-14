@@ -1,7 +1,7 @@
 # Brief addendum
 
-How to fill: paste the six lines below at the end of every builder or planner brief. Do not reword them. Change a line only if the task makes it false, and say why.
-When to delete: lines 1, 2, 3 and 6 never. They are not randomized. Lines 4 and 5 (report cap, planner short reply) are optional experiment arms: apply them only as the coin-flip log says.
+How to fill: paste the seven lines below at the end of every builder or planner brief. Do not reword them. Change a line only if the task makes it false, and say why.
+When to delete: lines 1, 2, 3, 6 and 7 never. They are not randomized. Lines 4 and 5 (report cap, planner short reply) are optional experiment arms: apply them only as the coin-flip log says.
 
 ---
 1. Test constraints: run one test run at a time. Do not start a second run while one is open.
@@ -10,3 +10,4 @@ When to delete: lines 1, 2, 3 and 6 never. They are not randomized. Lines 4 and 
 4. Report cap: your final report is 30 lines or fewer. Give results, file paths and numbers. Do not paste logs.
 5. Planners: write the plan to a file and reply in about 10 lines. Give the path and the key decisions.
 6. Push each commit the day you make it. End the session pushed, and confirm it on the remote.
+7. Source before claim: any statement about task state, a count, a path or a line comes from a file or command you read in this same turn. Name the source. If you did not read it, write "not checked". The coordinator follows this too, in every message to the operator. (Added 2026-11-14 after the coordinator wrote a file count, a marker count and a test command from memory; see log/tasks.jsonl.)
