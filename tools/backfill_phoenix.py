@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -812,6 +813,7 @@ class Count503(logging.Handler):
             Count503.n += 1
 
 
+MIN_FREE_BYTES = 30 * 2**30
 SEND_BATCH = 128  # spans per POST; Phoenix queues ingestion and answers 503 when behind
 SEND_PAUSE = 0.15  # seconds after each successful POST
 BACKOFF = (5, 15, 45)  # seconds after a failed POST (on top of the exporter's own retries)
@@ -894,6 +896,9 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         jobs = jobs[: a.limit]
     now_ns = time.time_ns()
     for job in jobs:
+        if shutil.disk_usage(Path.home()).free < MIN_FREE_BYTES:  # the only stop rule (operator 2026-11-14)
+            print(f"STOP: free disk is below {MIN_FREE_BYTES // 2**30} GiB; rerun later, progress is saved")
+            break
         rec = as_dict(files.get(job.rel))
         size = job.path.stat().st_size
         if rec.get("complete") is True and rec.get("size") == size and not a.force:
