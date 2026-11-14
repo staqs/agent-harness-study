@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
+LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
 DEFAULT_ENDPOINT = "http://127.0.0.1:6016/v1/traces"
 DEFAULT_STATE = Path.home() / "Documents/agent-logs/backfill-state.json"
 PROJECT = "claude-backfill"
@@ -184,6 +186,8 @@ class Msg:
     inputs: list[Inp] = field(default_factory=list)
     prior: int = 0
     end: int = 0
+    last_ts: int = 0
+    finished: bool = False  # a later record exists in the file
 
 
 @dataclass
@@ -192,6 +196,7 @@ class Turn:
     end: int
     txt: Txt
     ids: list[str]
+    key: str = ""
     task_id: str = ""
     source: str = "none"
     msgs: list[Msg] = field(default_factory=list)
@@ -280,7 +285,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             elif text and not results:
                 t = clip(cfg, stats, text)
                 ids = list(dict.fromkeys(TASK_RE.findall(text)))
-                turn = Turn(ts, ts, t, ids)
+                turn = Turn(ts, ts, t, ids, key=f"turn:{as_str(r.get('uuid')) or len(p.turns)}")
                 p.turns.append(turn)
                 stats.turns += 1
                 pending.append(Inp("user", "typed", t))
@@ -302,19 +307,21 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             msg = msgs.get(mid)
             if msg is None:
                 if turn is None:  # assistant before any typed user line
-                    turn = Turn(ts, ts, Txt("(no typed prompt)", 0), [])
+                    turn = Turn(ts, ts, Txt("(no typed prompt)", 0), [], key="turn:implicit")
                     p.turns.append(turn)
                     stats.turns += 1
                 msg = Msg(mid, as_str(m.get("model")) or "unknown", ts, pos, u, inputs=pending, prior=prior)
                 pending = []
                 prior += 1
                 stats.msgs += 1
+                msg.last_ts = ts
                 msgs[mid] = msg
                 turn.msgs.append(msg)
             else:
                 stats.deduped += 1  # DEDUPE RULE (same as harness_log.messages_of): once per message.id
                 msg.usage = u  # identical usage on every line; the last line wins
                 msg.last_pos = pos
+            msg.last_ts = ts or msg.last_ts
             for b in as_list(m.get("content")):
                 bd = as_dict(b)
                 bt = as_str(bd.get("type"))
@@ -332,6 +339,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         for m in t.msgs:
             m.end = stamps[m.last_pos + 1] if m.last_pos + 1 < len(stamps) else stamps[m.last_pos]
             m.end = max(m.end, m.start)
+            m.finished = m.last_pos + 1 < len(stamps)
     return assign_tasks(p, "", "")
 
 
@@ -360,8 +368,36 @@ class SpanPlan:
     attrs: dict[str, AttrVal]
     start: int
     end: int
-    parent: int | None
+    key: str  # stable inside one file; the span id is derived from (file, key)
+    parent_key: str | None
     error: bool = False
+
+
+@dataclass
+class MsgPlan:
+    msg: Msg
+    spans: list[SpanPlan]  # the model call first, then its tool calls
+
+
+@dataclass
+class TurnPlan:
+    turn: Turn
+    span: SpanPlan
+    msgs: list[MsgPlan]
+
+
+@dataclass
+class FilePlan:
+    root: SpanPlan
+    turns: list[TurnPlan]
+
+    def flat(self) -> list[SpanPlan]:
+        out = [self.root]
+        for t in self.turns:
+            out.append(t.span)
+            for m in t.msgs:
+                out.extend(m.spans)
+        return out
 
 
 def put_text(attrs: dict[str, AttrVal], key: str, t: Txt) -> None:
@@ -406,8 +442,7 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     for i, inp in enumerate(m.inputs[:MAX_MSGS]):
         a[f"llm.input_messages.{i}.message.role"] = inp.role
         a[f"llm.input_messages.{i}.message.content"] = f"[{inp.label}] {inp.txt.text}"
-    in_val = "\n\n".join(f"[{i.label}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
-    a["input.value"] = in_val
+    a["input.value"] = "\n\n".join(f"[{i.label}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
     reply = "\n".join(x.text for x in m.texts)
     a["llm.output_messages.0.message.role"] = "assistant"
     a["llm.output_messages.0.message.content"] = reply
@@ -418,19 +453,19 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
         a[f"{base}.function.arguments"] = tu.args.text
     calls = "\n".join(f"{tu.name}({tu.args.text})" for tu in m.tools)
     a["output.value"] = (reply + ("\n" if reply and calls else "") + calls) or "(empty)"
-    shown = [x for x in m.thinking]
-    a["thinking.blocks"] = len(shown)
-    a["thinking.value"] = "\n".join(x.text for x in shown if x) if any(shown) else "(not stored)"
+    a["thinking.blocks"] = len(m.thinking)
+    a["thinking.value"] = "\n".join(x.text for x in m.thinking if x) if any(m.thinking) else "(not stored)"
     return a
 
 
-def plan_session(p: Parsed, short_prefix: str, root_attrs: dict[str, AttrVal], root_name: str, kind: str) -> list[SpanPlan]:
+def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind: str) -> FilePlan:
     sid = p.session_id
     ra: dict[str, AttrVal] = {"openinference.span.kind": kind, "session.id": sid,
                               "git.branch": p.branch, "cwd": p.cwd, "first_timestamp_ns": p.first,
                               "last_timestamp_ns": p.last}
     ra.update(root_attrs)
-    plans = [SpanPlan(root_name, kind, ra, p.first, max(p.last, p.first), None)]
+    root = SpanPlan(root_name, kind, ra, p.first, max(p.last, p.first), "root", None)
+    fp = FilePlan(root, [])
     for t in p.turns:
         ta: dict[str, AttrVal] = {"openinference.span.kind": "CHAIN", "session.id": sid,
                                   "task.ids": ",".join(t.ids), "input.mime_type": "text/plain"}
@@ -439,11 +474,10 @@ def plan_session(p: Parsed, short_prefix: str, root_attrs: dict[str, AttrVal], r
         last_reply = next((m for m in reversed(t.msgs) if m.texts), None)
         if last_reply:
             ta["output.value"] = "\n".join(x.text for x in last_reply.texts)
-        ti = len(plans)
-        plans.append(SpanPlan("interaction", "CHAIN", ta, t.start, max(t.end, t.start), 0))
+        tp = TurnPlan(t, SpanPlan("interaction", "CHAIN", ta, t.start, max(t.end, t.start), t.key, "root"), [])
         for m in t.msgs:
-            li = len(plans)
-            plans.append(SpanPlan("llm_request", "LLM", llm_attrs(m, t, sid), m.start, m.end, ti))
+            lk = f"llm:{m.mid}"
+            spans = [SpanPlan("llm_request", "LLM", llm_attrs(m, t, sid), m.start, m.end, lk, t.key)]
             for tu in m.tools:
                 res = p.results.get(tu.id)
                 xa: dict[str, AttrVal] = {"openinference.span.kind": "TOOL", "session.id": sid,
@@ -455,8 +489,64 @@ def plan_session(p: Parsed, short_prefix: str, root_attrs: dict[str, AttrVal], r
                 if res:
                     put_text(xa, "output.value", res.txt)
                 end = res.ts if res and res.ts >= m.start else m.end
-                plans.append(SpanPlan(f"tool {tu.name}", "TOOL", xa, m.start, end, li, bool(res and res.is_error)))
-    return plans
+                spans.append(SpanPlan(f"tool {tu.name}", "TOOL", xa, m.start, end, f"tool:{tu.id}", lk,
+                                      bool(res and res.is_error)))
+            tp.msgs.append(MsgPlan(m, spans))
+        fp.turns.append(tp)
+    return fp
+
+
+# ---------------------------------------------------------------- incremental selection
+# Phoenix keeps the FIRST copy of a span id and drops later copies (tested 2026-11-14 with the same
+# span id sent twice: the first end time and attribute stayed). So a span is sent once, when it can
+# no longer change, and state records how many model calls and turns are already sent.
+
+
+@dataclass
+class Progress:
+    root: bool = False
+    msgs: int = 0
+    turns: int = 0
+    spans: int = 0
+
+
+def select(fp: FilePlan, prog: Progress, now_ns: int, settle_ns: int, wait_tool_ns: int = 600 * 10**9) -> tuple[list[SpanPlan], Progress]:
+    """Spans safe to send now, and the progress after sending them. Order-preserving frontier.
+
+    A model call is sent when a later record shows it finished (or settle seconds passed since its
+    last line) AND its tool calls have results (or a later model call exists, or 10 minutes passed).
+    A turn is sent when all its calls are sent and it is closed (a later turn exists) or quiet.
+    The root is sent once, with the end time known at that moment (it is not updated afterwards).
+    """
+    out: list[SpanPlan] = []
+    new = Progress(prog.root, prog.msgs, prog.turns, prog.spans)
+    if not new.root:
+        out.append(fp.root)
+        new.root = True
+    flat: list[tuple[int, MsgPlan]] = [(ti, m) for ti, t in enumerate(fp.turns) for m in t.msgs]
+    for i in range(prog.msgs, len(flat)):
+        _, mp = flat[i]
+        m = mp.msg
+        age = now_ns - m.last_ts
+        settled = m.finished or age >= settle_ns
+        has_later = i + 1 < len(flat)
+        tools_done = all(sp.attrs.get("tool.has_result") is True for sp in mp.spans[1:])
+        if settled and (tools_done or has_later or age >= wait_tool_ns):
+            out.extend(mp.spans)
+            new.msgs = i + 1
+        else:
+            break
+    for ti in range(prog.turns, len(fp.turns)):
+        tp = fp.turns[ti]
+        sent_all = all(flat_idx < new.msgs for flat_idx, (tti, _) in enumerate(flat) if tti == ti)
+        closed = ti + 1 < len(fp.turns) or now_ns - tp.turn.end >= settle_ns
+        if sent_all and closed:
+            out.append(tp.span)
+            new.turns = ti + 1
+        else:
+            break
+    new.spans += len(out)
+    return out, new
 
 
 # ---------------------------------------------------------------- files, state, sending
@@ -503,7 +593,7 @@ def fingerprint(path: Path) -> str:
 
 
 def load_state(path: Path) -> tuple[dict[str, object], dict[str, str]]:
-    """Returns (files, task_map). files: rel path -> {done, spans, sha}; task_map: Agent tool_use_id -> task id."""
+    """Returns (files, task_map). files: rel path -> progress record; task_map: Agent tool_use_id -> task id."""
     if not path.is_file():
         return {}, {}
     d = as_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -513,10 +603,16 @@ def load_state(path: Path) -> tuple[dict[str, object], dict[str, str]]:
 
 def save_state(path: Path, files: dict[str, object], task_map: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"files": files, "task_map": task_map}), encoding="utf-8")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"files": files, "task_map": task_map}), encoding="utf-8")
+    tmp.replace(path)
 
 
-def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> list[SpanPlan]:
+def progress_of(rec: dict[str, object]) -> Progress:
+    return Progress(rec.get("root") is True, as_int(rec.get("msgs")), as_int(rec.get("turns")), as_int(rec.get("spans")))
+
+
+def build_parts(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> FilePlan:
     p = parse_session(job.path, job.session_id, cfg, stats)
     if not job.is_sub:
         for t in p.turns:
@@ -524,7 +620,7 @@ def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> li
                 for tu in m.tools:
                     if tu.name == "Agent":
                         task_map[tu.id] = t.task_id
-        return plan_session(p, "", {}, f"session {job.session_id[:8]}", "CHAIN")
+        return plan_session(p, {}, f"session {job.session_id[:8]}", "CHAIN")
     ptu = as_str(job.meta.get("toolUseId"))
     inherited = task_map.get(ptu, "")
     assign_tasks(p, inherited, "inherited")
@@ -537,19 +633,44 @@ def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> li
         ra["task.id"] = inherited
     if job.workflow:
         ra["workflow"] = job.workflow
-    return plan_session(p, "", ra, f"subagent {atype} {job.path.stem.replace('agent-', '')[:8]}", "AGENT")
+    return plan_session(p, ra, f"subagent {atype} {job.path.stem.replace('agent-', '')[:8]}", "AGENT")
 
 
-def send(plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
-    """Send one file as one trace. Returns the number of spans the exporter reported as sent."""
+def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> list[SpanPlan]:
+    """Every span of the file, in tree order (parents first)."""
+    return build_parts(job, cfg, stats, task_map).flat()
+
+
+def span_id_of(rel: str, key: str) -> int:
+    n = int.from_bytes(hashlib.sha256(f"{rel}|{key}".encode()).digest()[:8], "big")
+    return n or 1
+
+
+def trace_id_of(rel: str) -> int:
+    return int.from_bytes(hashlib.sha256(f"trace|{rel}".encode()).digest()[:16], "big") or 1
+
+
+def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
+    """Send spans (one trace per file, deterministic ids). Returns spans the exporter reported as sent."""
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
-    from opentelemetry.trace import Span, Status, StatusCode
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExportResult
+    from opentelemetry.sdk.trace.id_generator import IdGenerator
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, Status, StatusCode, TraceFlags
 
     sent = [0]
+    tid = trace_id_of(rel)
+
+    class Fixed(IdGenerator):
+        nxt = 1
+
+        def generate_span_id(self) -> int:
+            return Fixed.nxt
+
+        def generate_trace_id(self) -> int:
+            return tid
 
     class Retrying(OTLPSpanExporter):
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
@@ -560,19 +681,20 @@ def send(plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
                 time.sleep(1 + attempt)
             return SpanExportResult.FAILURE
 
-    exporter: SpanExporter = Retrying(endpoint=endpoint)
     provider = TracerProvider(resource=Resource.create({"openinference.project.name": PROJECT, "service.name": PROJECT}),
-                              span_limits=SpanLimits(max_span_attributes=100_000))
-    provider.add_span_processor(BatchSpanProcessor(exporter, max_queue_size=8192, max_export_batch_size=512))
+                              span_limits=SpanLimits(max_span_attributes=100_000), id_generator=Fixed())
+    provider.add_span_processor(BatchSpanProcessor(Retrying(endpoint=endpoint), max_queue_size=8192, max_export_batch_size=512))
     tracer = provider.get_tracer("backfill_phoenix")
-    spans: list[Span] = []
     for i, sp in enumerate(plans):
-        ctx = None if sp.parent is None else trace.set_span_in_context(spans[sp.parent])
+        ctx = None
+        if sp.parent_key is not None:
+            parent = NonRecordingSpan(SpanContext(tid, span_id_of(rel, sp.parent_key), False, TraceFlags(TraceFlags.SAMPLED)))
+            ctx = trace.set_span_in_context(parent)
+        Fixed.nxt = span_id_of(rel, sp.key)
         s = tracer.start_span(sp.name, context=ctx, start_time=sp.start, attributes=dict(sp.attrs))
         if sp.error:
             s.set_status(Status(StatusCode.ERROR))
         s.end(end_time=sp.end)
-        spans.append(s)
         if (i + 1) % flush_every == 0:
             provider.force_flush(120_000)
     provider.force_flush(120_000)
@@ -580,8 +702,90 @@ def send(plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
     return sent[0]
 
 
+@dataclass
+class Totals:
+    files: int = 0
+    subs: int = 0
+    planned: int = 0
+    sent: int = 0
+    held: int = 0
+    skipped: int = 0
+    stats: Stats = field(default_factory=Stats)
+    biggest: tuple[str, int] = ("", 0)
+    by_source: Counter[str] = field(default_factory=Counter)
+    task_sessions: dict[str, set[str]] = field(default_factory=dict)
+    task_turns: Counter[str] = field(default_factory=Counter)
+    task_calls: Counter[str] = field(default_factory=Counter)
+
+
+def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_map: dict[str, str], tot: Totals) -> None:
+    jobs = find_jobs(a.root, a.session, not a.no_subagents, a.subagents_only)
+    if a.limit:
+        jobs = jobs[: a.limit]
+    now_ns = time.time_ns()
+    for job in jobs:
+        rec = as_dict(files.get(job.rel))
+        size = job.path.stat().st_size
+        if rec.get("complete") is True and rec.get("size") == size and not a.force:
+            tot.skipped += 1
+            continue
+        prog = Progress() if a.force else progress_of(rec)
+        st = Stats()
+        fp = build_parts(job, cfg, st, task_map)
+        flat = fp.flat()
+        chosen, new = select(fp, prog, now_ns, int(a.settle_seconds * 1e9))
+        sent = 0
+        if not a.dry_run:
+            sent = send(job.rel, chosen, a.endpoint) if chosen else 0
+            if sent == len(chosen):
+                complete = new.msgs == sum(len(t.msgs) for t in fp.turns) and new.turns == len(fp.turns)
+                files[job.rel] = {"complete": complete, "size": size, "sha": fingerprint(job.path), "root": new.root,
+                                  "msgs": new.msgs, "turns": new.turns, "spans": new.spans}
+            else:
+                print(f"ERROR {job.rel[:8]}: exporter reported {sent} of {len(chosen)} spans; progress not advanced")
+            save_state(a.state, files, task_map)
+        tot.files += 1
+        tot.planned += len(flat)
+        tot.sent += sent
+        tot.held += len(flat) - new.spans
+        if len(flat) > tot.biggest[1]:
+            tot.biggest = (job.rel[:12], len(flat))
+        tot.stats.masked.update(st.masked)
+        tot.stats.truncated += st.truncated
+        tot.stats.deduped += st.deduped
+        tot.stats.turns += st.turns
+        tot.stats.msgs += st.msgs
+        if job.is_sub:
+            tot.subs += 1
+        for tp in fp.turns:
+            tot.by_source[tp.turn.source] += 1
+            if tp.turn.task_id:
+                tot.task_sessions.setdefault(tp.turn.task_id, set()).add(job.session_id)
+                tot.task_turns[tp.turn.task_id] += 1
+                tot.task_calls[tp.turn.task_id] += len(tp.msgs)
+        if not job.is_sub or a.verbose:
+            print(f"{'sub' if job.is_sub else 'main'} {job.rel[:8]} planned={len(flat)} sent={sent} "
+                  f"held_back={len(flat) - new.spans} "
+                  f"deduped={st.deduped} truncated={st.truncated} masked={dict(st.masked)}")
+
+
+def print_totals(tot: Totals) -> None:
+    print(f"TOTAL files={tot.files} (subagent files={tot.subs}, skipped complete={tot.skipped}) "
+          f"spans_planned={tot.planned} spans_sent={tot.sent} held_back={tot.held} "
+          f"turns={tot.stats.turns} model_calls={tot.stats.msgs} deduped_lines={tot.stats.deduped} "
+          f"truncated_fields={tot.stats.truncated} masked={dict(tot.stats.masked)} biggest={tot.biggest}")
+    n = sum(tot.by_source.values())
+    if n:
+        print("TURNS by task.id.source: " + ", ".join(f"{k}={v} ({v / n:.0%})" for k, v in tot.by_source.most_common()))
+        print("TOP TASKS by model calls (task, sessions, turns, calls):")
+        for tid, calls in tot.task_calls.most_common(10):
+            print(f"  {tid} sessions={len(tot.task_sessions[tid])} turns={tot.task_turns[tid]} calls={calls}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="Keep the backup fresh without deleting: rsync -a <live>/ ~/Documents/agent-logs/claude-transcripts/ "
+                                        "(or pass --sync-backup --live-root <live>). --root may be the live folder (read only).")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     ap.add_argument("--state", type=Path, default=DEFAULT_STATE)
@@ -592,78 +796,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-chars", type=int, default=8000)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-mask", action="store_true")
-    ap.add_argument("--force", action="store_true", help="redo done files (Phoenix will hold duplicates)")
+    ap.add_argument("--force", action="store_true", help="redo files from the start (Phoenix keeps the first copy of each span id, so this adds nothing)")
     ap.add_argument("--verbose", action="store_true", help="one line per subagent file too")
+    ap.add_argument("--settle-seconds", type=float, default=30.0, help="hold back a model call or turn until this long after its last line")
+    ap.add_argument("--watch", action="store_true", help="loop: read new lines, send, sleep")
+    ap.add_argument("--interval", type=float, default=20.0)
+    ap.add_argument("--sync-backup", action="store_true", help="before each round run rsync -a (no --delete) from --live-root into --root")
+    ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
     a = ap.parse_args(argv)
     cfg = Cfg(a.max_chars, not a.no_mask)
-    if a.force and not a.dry_run:
-        print("WARNING: --force re-sends files; Phoenix will hold duplicate traces.", file=sys.stderr)
     files, task_map = load_state(a.state)
-    jobs = find_jobs(a.root, a.session, not a.no_subagents, a.subagents_only)
-    if a.limit:
-        jobs = jobs[: a.limit]
-    total = Stats()
-    n_files = n_planned = n_sent = n_skipped = 0
-    biggest = ("", 0)
-    by_source: Counter[str] = Counter()
-    task_sessions: dict[str, set[str]] = {}
-    task_turns: Counter[str] = Counter()
-    task_calls: Counter[str] = Counter()
-    sub_planned = sub_files = 0
-    for job in jobs:
-        fp = fingerprint(job.path)
-        done = as_dict(files.get(job.rel))
-        if done.get("done") is True and not a.force:
-            n_skipped += 1
-            if done.get("sha") != fp:
-                print(f"note {job.rel[:8]}: changed since it was sent; skipped (use --force)")
-            continue
-        st = Stats()
-        plans = build_plan(job, cfg, st, task_map)
-        for sp in plans:
-            tid = sp.attrs.get("task.id")
-            if sp.name == "interaction":
-                by_source[as_str(sp.attrs.get("task.id.source"))] += 1
-            if isinstance(tid, str):
-                task_sessions.setdefault(tid, set()).add(job.session_id)
-                if sp.name == "interaction":
-                    task_turns[tid] += 1
-                elif sp.name == "llm_request":
-                    task_calls[tid] += 1
-        sent = 0
-        if not a.dry_run:
-            sent = send(plans, a.endpoint)
-            ok = sent == len(plans)
-            files[job.rel] = {"done": ok, "spans": sent, "sha": fp}
-            save_state(a.state, files, task_map)
-        n_files += 1
-        n_planned += len(plans)
-        n_sent += sent
-        if len(plans) > biggest[1]:
-            biggest = (job.rel[:12], len(plans))
-        total.masked.update(st.masked)
-        total.truncated += st.truncated
-        total.deduped += st.deduped
-        total.turns += st.turns
-        total.msgs += st.msgs
-        if job.is_sub:
-            sub_files += 1
-            sub_planned += len(plans)
-        if not job.is_sub or a.verbose:
-            kind = "sub" if job.is_sub else "main"
-            print(f"{kind} {job.rel[:8]} planned={len(plans)} sent={sent} deduped={st.deduped} "
-                  f"truncated={st.truncated} masked={dict(st.masked)}")
-    print(f"TOTAL files={n_files} (subagent files={sub_files}, skipped done={n_skipped}) "
-          f"spans_planned={n_planned} (subagent spans={sub_planned}) spans_sent={n_sent} "
-          f"turns={total.turns} model_calls={total.msgs} deduped_lines={total.deduped} "
-          f"truncated_fields={total.truncated} masked={dict(total.masked)} biggest={biggest}")
-    n_turns = sum(by_source.values())
-    if n_turns:
-        print("TURNS by task.id.source: " + ", ".join(f"{k}={v} ({v / n_turns:.0%})" for k, v in by_source.most_common()))
-    print("TOP TASKS by model calls (task, sessions, turns, calls):")
-    for tid, calls in task_calls.most_common(10):
-        print(f"  {tid} sessions={len(task_sessions[tid])} turns={task_turns[tid]} calls={calls}")
-    return 0
+    while True:
+        if a.sync_backup:
+            subprocess.run(["rsync", "-a", f"{a.live_root}/", f"{a.root}/"], check=True)
+        tot = Totals()
+        run_round(a, cfg, files, task_map, tot)
+        print_totals(tot) if not a.watch else print(
+            f"round {time.strftime('%H:%M:%S')} files_with_work={tot.files} spans_sent={tot.sent} "
+            f"held_back={tot.held} skipped_complete={tot.skipped}", flush=True)
+        if not a.watch:
+            return 0
+        try:
+            time.sleep(a.interval)
+        except KeyboardInterrupt:
+            print("stopped; every file was flushed at the end of its send")
+            return 0
 
 
 if __name__ == "__main__":

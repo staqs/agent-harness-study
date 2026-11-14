@@ -91,7 +91,7 @@ def test_times_never_inverted_and_parents_valid() -> None:
     plans, _, _ = plan_main()
     for i, p in enumerate(plans):
         assert p.end >= p.start > 0
-        assert p.parent is None or p.parent < i
+        assert p.parent_key is None or p.parent_key in {q.key for q in plans[:i]}
 
 
 def test_task_named_and_carried() -> None:
@@ -154,3 +154,46 @@ def test_no_mask_flag() -> None:
     st = b.Stats()
     t = b.clip(b.Cfg(mask=False), st, "DB_PASSWORD=hunter2hunter2")
     assert "hunter2" in t.text and not st.masked
+
+
+def grown_plan(tmp_path: Path, n_lines: int) -> b.FilePlan:
+    lines = (FX / "sess-1.jsonl").read_text().splitlines(keepends=True)[:n_lines]
+    f = tmp_path / "sess-1.jsonl"
+    f.write_text("".join(lines))
+    job = b.Job(f, "sess-1.jsonl", "sess-1", False)
+    return b.build_parts(job, CFG, b.Stats(), {})
+
+
+def test_growing_file_each_span_sent_once(tmp_path: Path) -> None:
+    now = b.to_ns("2026-11-01T10:00:10.000Z")  # 3 s after msg_B... first run sees 11 lines
+    settle = 30 * 10**9
+    fp1 = grown_plan(tmp_path, 11)  # up to the Agent tool_result: msg_A finished, msg_B not yet written
+    out1, prog1 = b.select(fp1, b.Progress(), now, settle)
+    keys1 = [s.key for s in out1]
+    assert keys1[0] == "root" and any(k.startswith("llm:msg_A") for k in keys1)
+    assert not any(k.startswith("turn:") for k in keys1)  # turn still open and recent
+    assert prog1.msgs == 1 and prog1.turns == 0
+    fp2 = grown_plan(tmp_path, 100)  # whole file
+    later = b.to_ns("2026-11-01T11:00:00.000Z")
+    out2, prog2 = b.select(fp2, prog1, later, settle)
+    keys2 = [s.key for s in out2]
+    assert not set(keys1) & set(keys2)  # nothing sent twice
+    assert sorted(keys1 + keys2) == sorted(s.key for s in fp2.flat())  # and nothing lost
+    assert prog2.msgs == 3 and prog2.turns == 2
+
+
+def test_streaming_message_waits_for_settle(tmp_path: Path) -> None:
+    fp = grown_plan(tmp_path, 7)  # msg_A still streaming: its last line is the last record
+    just_after = b.to_ns("2026-11-01T10:00:04.000Z")
+    out, prog = b.select(fp, b.Progress(), just_after, 30 * 10**9)
+    assert [s.key for s in out] == ["root"] and prog.msgs == 0
+    out, prog = b.select(fp, prog, just_after + 40 * 10**9, 30 * 10**9)  # 30 s passed, but a tool has no result
+    assert prog.msgs == 0  # waits for tool results until a later call exists or 10 min pass
+    out, prog = b.select(fp, prog, just_after + 700 * 10**9, 30 * 10**9)
+    assert prog.msgs == 1
+
+
+def test_span_ids_are_deterministic() -> None:
+    assert b.span_id_of("a.jsonl", "llm:x") == b.span_id_of("a.jsonl", "llm:x")
+    assert b.span_id_of("a.jsonl", "llm:x") != b.span_id_of("b.jsonl", "llm:x")
+    assert 0 < b.trace_id_of("a.jsonl") < 2**128
