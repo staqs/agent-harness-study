@@ -242,6 +242,7 @@ class Turn:
     txt: Txt
     ids: list[str]
     key: str = ""
+    idle_ms: int = 0  # gap between the end of the previous turn and the start of this one
     task_id: str = ""
     source: str = "none"
     msgs: list[Msg] = field(default_factory=list)
@@ -345,6 +346,7 @@ def attachment_text(a: dict[str, object]) -> str:
 def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed:
     p = Parsed(session_id=session_id)
     stamps: list[int] = []  # one per timestamped record; a message ends at the NEXT record
+    turn_starts: set[int] = set()  # stamp positions of typed prompts: the idle gap before one is not work
     msgs: dict[str, Msg] = {}
     pending: list[Inp] = []
     turn: Turn | None = None
@@ -359,8 +361,6 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             stamps.append(ts)
             p.first = p.first or ts
             p.last = ts
-            if turn:
-                turn.end = ts
         pos = len(stamps) - 1
         p.branch = p.branch or as_str(r.get("gitBranch"))
         p.cwd = p.cwd or as_str(r.get("cwd"))
@@ -395,6 +395,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             elif text and not results:
                 t = clip(cfg, stats, text, w(f"{as_str(r.get('uuid'))}-prompt"))
                 ids = list(dict.fromkeys(TASK_RE.findall(text)))
+                turn_starts.add(pos)
                 turn = Turn(ts, ts, t, ids, key=f"turn:{as_str(r.get('uuid')) or len(p.turns)}")
                 p.turns.append(turn)
                 stats.turns += 1
@@ -449,11 +450,20 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                         msg.tools.append(ToolUse(tid, as_str(bd.get("name")), clip(cfg, stats, args, w(f"{tid}-input"))))
                 else:
                     stats.skipped[f"block:{bt or 'none'}"] += 1
+    prev_end = 0
     for t in p.turns:
         for m in t.msgs:
-            m.end = stamps[m.last_pos + 1] if m.last_pos + 1 < len(stamps) else stamps[m.last_pos]
+            nxt = m.last_pos + 1
+            # a model call ends at the next record, except when that record is the next typed prompt
+            # (the gap before it is the operator's idle time, not model time)
+            m.end = m.last_ts if nxt >= len(stamps) or nxt in turn_starts else stamps[nxt]
             m.end = max(m.end, m.start)
-            m.finished = m.last_pos + 1 < len(stamps)
+            m.finished = nxt < len(stamps)
+        ends = [m.end for m in t.msgs]
+        ends += [p.results[tu.id].ts for m in t.msgs for tu in m.tools if tu.id in p.results]
+        t.end = max([t.start, *ends])
+        t.idle_ms = max(0, (t.start - prev_end) // 1_000_000) if prev_end else 0
+        prev_end = t.end
     return assign_tasks(p, "", "")
 
 
@@ -599,7 +609,8 @@ def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind
         tk = t.key if per_turn_traces else "root"
         ta: dict[str, AttrVal] = {"openinference.span.kind": "CHAIN", "session.id": sid,
                                   "task.ids": ",".join(t.ids), "input.mime_type": "text/plain",
-                                  "output.mime_type": "text/plain", "git.branch": p.branch, "cwd": p.cwd}
+                                  "output.mime_type": "text/plain", "git.branch": p.branch, "cwd": p.cwd,
+                                  "idle_before_ms": t.idle_ms}
         ta.update(task_attrs(t))
         put_text(ta, "input.value", t.txt)
         last_reply = next((m for m in reversed(t.msgs) if m.texts), None)

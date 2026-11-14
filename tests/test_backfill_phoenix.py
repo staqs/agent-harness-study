@@ -295,3 +295,13 @@ def test_cut_text_is_saved_in_full(tmp_path: Path) -> None:
 def test_skipped_types_are_counted() -> None:
     _, st, _ = plan_main()
     assert st.skipped["record:queue-operation"] == 1  # the fixture has one queue-operation line
+
+
+def test_turn_ends_at_last_work_not_at_next_prompt() -> None:
+    plans, _, _ = plan_main()
+    t1, t2 = [p for p in plans if p.name == "interaction"]
+    assert t1.end == b.to_ns("2026-11-01T10:00:07.100Z")  # last model call line, not the 10:01:00 prompt
+    assert t1.attrs["idle_before_ms"] == 0
+    assert t2.attrs["idle_before_ms"] == 52900  # 10:01:00.000 minus 10:00:07.100
+    msg_b = [p for p in plans if p.name == "llm_request"][1]
+    assert msg_b.end == b.to_ns("2026-11-01T10:00:07.100Z")
