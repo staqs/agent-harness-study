@@ -269,3 +269,14 @@ def test_watch_new_block_carries_reasoning_and_exact_request(tmp_path: Path) -> 
     assert len(new) == 1
     assert parts(new[0].attrs)[0] == ("reasoning", "late thought")
     assert new[0].attrs["input.source"] == "exact" and new[0].attrs["input.exact.ref"] == "rq3"
+
+
+def test_phoenix_side_count_reads_the_rest_span_shape(tmp_path: Path) -> None:
+    plans, _ = plans_of(write(tmp_path, exact_rows() + [
+        assistant("2026-11-01T10:00:05.000Z", "mT", [{"type": "thinking", "thinking": "t1", "signature": "k"}])]), tmp_path)
+    # what the REST API returns: flat attributes, and the span kind in its own field (not in attributes)
+    rest = [{"span_kind": sp.kind, "attributes": {k: v for k, v in sp.attrs.items() if k != "openinference.span.kind"}}
+            for sp in plans]
+    ph, n = b.count_phoenix(rest, {"s1"})
+    assert n == 4 and ph.think_text == 1 and ph.refs == {"rq1", "rq2"} and len(ph.blobs) == 1
+    assert b.count_phoenix(rest, {"other"})[1] == 0

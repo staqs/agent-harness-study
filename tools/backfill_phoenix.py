@@ -9,11 +9,15 @@
 
 Reads the backup copy of the transcripts (read only). Local only. Counts only on stdout.
 
-LIMIT (read this): a transcript stores only what is NEW at each step (the typed text, tool
-results, attachments). It does NOT store the system prompt or the assembled request. So the
-input of a model-call span is the new inputs since the previous assistant message, plus the
-attribute context.prior_messages (how many model replies came before). Exact request bodies
-exist only live, with OTEL_LOG_RAW_API_BODIES, as a log event; Phoenix stores traces only.
+LIMIT (read this): a transcript stores only what is NEW at each step (the typed text, tool results,
+attachments). For most calls it does NOT store the system prompt or the assembled request, so the input of a
+model-call span is the new inputs since the previous assistant message, plus context.prior_messages
+(input.source = "rebuilt"). Newer transcripts also hold api-request, api-request-shape and api-request-blob
+records: for a call with such a record the span shows the exact request as stored (params, system and tool shape
+by path, the tail messages) and input.source = "exact". A request with no reply in the file gets its own span
+(request.no_reply). Reasoning: one native OpenInference "reasoning" content part per thinking block, and
+"(reasoning not stored: signature only)" when Claude Code stored no text. --reconcile counts all of this against
+the raw transcripts (counts only, nothing sent).
 
 TASK IDS ARE A HEURISTIC, NOT A FACT: transcripts record no task per message. Per user turn,
 task.ids = ids found by regex in the turn's typed text; if none, the last named id of an earlier
@@ -48,7 +52,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
 LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
@@ -1490,6 +1494,18 @@ def rest_spans(endpoint: str, project: str) -> Iterator[dict[str, object]]:
             return
 
 
+def count_phoenix(spans: Iterable[dict[str, object]], sessions: set[str]) -> tuple[Counts, int]:
+    """Count the model-call spans Phoenix holds for these sessions. The REST span has the kind as its own
+    field (span_kind), not inside attributes."""
+    ph, n = Counts(), 0
+    for sp in spans:
+        at = {k: v for k, v in as_dict(sp.get("attributes")).items() if isinstance(v, (str, int, float, bool))}
+        if as_str(at.get("session.id")) in sessions and as_str(sp.get("span_kind")) == "LLM":
+            n += 1
+            count_emitted(ph, at)
+    return ph, n
+
+
 def run_reconcile(a: argparse.Namespace, cfg: Cfg) -> int:
     """Dry run over every transcript under --root (subagent files included): sends and writes nothing."""
     jobs = find_jobs(a.root, a.session, not a.no_subagents, a.subagents_only)
@@ -1516,13 +1532,7 @@ def run_reconcile(a: argparse.Namespace, cfg: Cfg) -> int:
           f"tail entries by source={dict(emit.tail)}; thinking lines repeated and counted once are not in either number")
     print(f"  files with api-request* records={raw.files}; cut fields={st.truncated}, shortened={st.shortened}")
     if a.verify_phoenix:
-        ph = Counts()
-        n = 0
-        for sp in rest_spans(a.endpoint, a.verify_phoenix):
-            at = {k: v for k, v in as_dict(sp.get("attributes")).items() if isinstance(v, (str, int, float, bool))}
-            if as_str(at.get("session.id")) in sessions and as_str(at.get("openinference.span.kind")) == "LLM":
-                n += 1
-                count_emitted(ph, at)
+        ph, n = count_phoenix(rest_spans(a.endpoint, a.verify_phoenix), sessions)
         print(f"PHOENIX project={a.verify_phoenix} model-call spans of these sessions={n}")
         diffs += ["phoenix:" + d for d in reconcile_report(emit, ph)]
     print("RESULT " + ("OK: every count equal" if not diffs else f"FAIL: {diffs}"))

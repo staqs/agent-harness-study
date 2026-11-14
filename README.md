@@ -11,7 +11,7 @@ Status (2026-11-14): tools built and tested; baseline tasks logged; pre-registra
 - `templates/`: state file, lesson, brief addendum.
 - `log/tasks.jsonl`: one record per task. `log/arms.jsonl`: coin flips (one flip, voided) plus, once `assign-day --init-seed --commit` runs, a `day_seed` header and one `day_arm` record per day.
 - `reports/`: first run, search test, Phoenix trace test, backfill, 30-day corrections baseline.
-- `tools/`: `harness_log.py` (sessions, compactions, tasks, cost, by-day, flip, assign-day, reasoning-check, context, recall), `sample_size.py`, `label_messages.py`, `label_agreement.py`, `backfill_phoenix.py`, `journal.sh`, `ui_shot.cjs`.
+- `tools/`: `harness_log.py` (sessions, compactions, tasks, cost, by-day, flip, assign-day, reasoning-check, context, recall), `sample_size.py`, `label_messages.py`, `label_agreement.py`, `backfill_phoenix.py` (transcripts into Phoenix with text, reasoning and the exact request where stored; `--reconcile` proves by counts that none is dropped; `--project` picks the Phoenix project), `phoenix_variants_probe.py` (scratch-project probe of how Phoenix draws reasoning), `journal.sh`, `ui_shot.cjs`.
 
 ## Tools (`tools/harness_log.py`, Python 3.12, standard library)
 Run: `python3 tools/harness_log.py <command>`. Tests: `uv run --with pytest python -m pytest -q`.
