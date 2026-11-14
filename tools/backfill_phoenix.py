@@ -128,6 +128,9 @@ class Stats:
     notices: int = 0  # background agent results (queued_command task-notification)
     attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
+    thinking_total: int = 0  # thinking blocks seen; each becomes one reasoning part in its model-call span
+    thinking_text: int = 0  # ... with text
+    thinking_empty: int = 0  # ... signature only (Claude Code stored no text)
 
 
 def mask_text(text: str, stats: Stats) -> str:
@@ -235,6 +238,7 @@ SYSTEM_TYPES = {
 TOOL_HOOK_TYPES = {"file", "edited_text_file", "hook_success", "hook_additional_context", "hook_system_message",
                    "hook_non_blocking_error", "async_hook_response"}
 SHORT_LINE = 200
+NO_REASONING = "(reasoning not stored: signature only)"
 
 
 def attachment_class(t: str) -> str:
@@ -540,6 +544,9 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                     msg.texts.append(clip(cfg, stats, as_str(bd.get("text")), w(f"{mid}-text{len(msg.texts)}")))
                 elif bt == "thinking":
                     s = as_str(bd.get("thinking"))
+                    stats.thinking_total += 1
+                    stats.thinking_text += 1 if s else 0
+                    stats.thinking_empty += 0 if s else 1
                     msg.thinking.append(clip(cfg, stats, s, w(f"{mid}-thinking{len(msg.thinking)}")) if s else None)
                 elif bt == "tool_use":
                     tid = as_str(bd.get("id"))
@@ -686,8 +693,20 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
             a[f"{base}.content"] = f"[{tag(inp)}] {inp.txt.text}"
     a["input.value"] = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
     reply = "\n".join(x.text for x in m.texts)
-    a["llm.output_messages.0.message.role"] = "assistant"
-    a["llm.output_messages.0.message.content"] = reply
+    o = "llm.output_messages.0.message"
+    a[f"{o}.role"] = "assistant"
+    # Reasoning is one native OpenInference "reasoning" content part per thinking block (Phoenix draws it as a
+    # collapsible "Reasoning" section; checked 2026-11-14, a custom attribute is not drawn). No thinking block:
+    # the plain .content form. OpenInference allows one form or the other per message.
+    out_parts = [("reasoning", x.text if x else NO_REASONING) for x in m.thinking]
+    if out_parts:
+        if reply:
+            out_parts.append(("text", reply))
+        for k, (ptype, ptext) in enumerate(out_parts):
+            a[f"{o}.contents.{k}.message_content.type"] = ptype
+            a[f"{o}.contents.{k}.message_content.text"] = ptext
+    else:
+        a[f"{o}.content"] = reply
     for j, tu in enumerate(m.tools[:MAX_MSGS]):
         base = f"llm.output_messages.0.message.tool_calls.{j}.tool_call"
         a[f"{base}.id"] = tu.id
@@ -696,6 +715,8 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     calls = "\n".join(f"{tu.name}({tu.args.text})" for tu in m.tools)
     a["output.value"] = (reply + ("\n" if reply and calls else "") + calls) or "(empty)"
     a["thinking.blocks"] = len(m.thinking)
+    a["thinking.with_text"] = sum(1 for x in m.thinking if x)
+    a["thinking.empty"] = sum(1 for x in m.thinking if not x)
     a["thinking.value"] = "\n".join(x.text for x in m.thinking if x) if any(m.thinking) else "(not stored by Claude Code)"
     return a
 
@@ -1046,6 +1067,9 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.midturn += st.midturn
         tot.stats.notices += st.notices
         tot.stats.shortened += st.shortened
+        tot.stats.thinking_total += st.thinking_total
+        tot.stats.thinking_text += st.thinking_text
+        tot.stats.thinking_empty += st.thinking_empty
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -1070,6 +1094,7 @@ def print_totals(tot: Totals) -> None:
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
     print(f"ATTACHMENT type|class counts={dict(s.attach.most_common())}")
     print(f"OWNER mid-turn messages rendered as turns={s.midturn}; agent results rendered={s.notices}; system lines shortened (full text in files)={s.shortened}")
+    print(f"THINKING blocks total={s.thinking_total} with_text={s.thinking_text} empty_signature_only={s.thinking_empty}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
     if n:
