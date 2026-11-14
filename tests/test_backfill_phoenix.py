@@ -71,7 +71,7 @@ def test_llm_span_openinference_fields() -> None:
 def test_empty_thinking_not_stored() -> None:
     plans, _, _ = plan_main()
     llms = [p for p in plans if p.name == "llm_request"]
-    assert llms[1].attrs["thinking.value"] == "(not stored)"
+    assert llms[1].attrs["thinking.value"] == "(not stored by Claude Code)"
     assert llms[1].attrs["context.prior_messages"] == 1
     # tool results are the new input of the next call
     assert "tool_result:toolu_R" in str(llms[1].attrs["input.value"])
@@ -119,9 +119,9 @@ def test_subagent_trace_inherits_task() -> None:
 
 
 def test_truncation_keeps_original_length() -> None:
-    plans, st, _ = plan_main(b.Cfg(max_chars=5))
+    plans, st, _ = plan_main(b.Cfg(max_chars=5, text_dir=Path('/nonexistent-not-written')))
     read = next(p for p in plans if p.name == "tool Read")
-    assert str(read.attrs["output.value"]).startswith("file ") and "…[+" in str(read.attrs["output.value"])
+    assert str(read.attrs["output.value"]).startswith("file ") and "…[+4 chars, full text" in str(read.attrs["output.value"])
     assert read.attrs["output.value.chars"] == len("file body")
     assert st.truncated > 0
 
@@ -277,3 +277,21 @@ def test_large_image_is_path_only_and_dry_run_writes_nothing(tmp_path: Path) -> 
     llm = [p for p in plans if p.name == "llm_request"][1]
     url = str(llm.attrs["llm.input_messages.0.message.contents.1.message_content.image.image.url"])
     assert url.startswith("file://") and "toolu_I-0.png" in url
+
+
+def test_cut_text_is_saved_in_full(tmp_path: Path) -> None:
+    cfg = b.Cfg(max_chars=5, text_dir=tmp_path / "text", write_images=True)
+    st = b.Stats()
+    job = b.Job(FX / "sess-1.jsonl", "sess-1.jsonl", "sess-1", False)
+    plans = b.build_plan(job, cfg, st, {})
+    read = next(p for p in plans if p.name == "tool Read")
+    assert read.attrs["output.value.chars"] == 9
+    saved = tmp_path / "text" / "sess-1" / "toolu_R-result.txt"
+    assert saved.read_text() == "file body" and (tmp_path / "text").stat().st_mode & 0o777 == 0o700
+    assert str(saved) in str(read.attrs["output.value"])
+    assert st.largest_cut >= 9
+
+
+def test_skipped_types_are_counted() -> None:
+    _, st, _ = plan_main()
+    assert st.skipped["record:queue-operation"] == 1  # the fixture has one queue-operation line

@@ -51,6 +51,7 @@ from typing import Iterator, Sequence
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
 LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
 DEFAULT_ENDPOINT = "http://127.0.0.1:6016/v1/traces"
+TEXT_DIR = Path.home() / "Documents/agent-logs/text"
 IMAGE_DIR = Path.home() / "Documents/agent-logs/images"
 DEFAULT_STATE = Path.home() / "Documents/agent-logs/backfill-state.json"
 PROJECT = "claude-backfill"
@@ -117,6 +118,8 @@ class Stats:
     images_path_only: int = 0
     images_bytes: int = 0
     images_bad: int = 0
+    largest_cut: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
 
 
 def mask_text(text: str, stats: Stats) -> str:
@@ -137,7 +140,8 @@ def mask_text(text: str, stats: Stats) -> str:
 
 @dataclass
 class Cfg:
-    max_chars: int = 8000
+    max_chars: int = 100_000
+    text_dir: Path = TEXT_DIR
     mask: bool = True
     image_dir: Path = IMAGE_DIR
     write_images: bool = False  # off in --dry-run: decoding is counted, nothing is written
@@ -150,13 +154,32 @@ class Txt:
     chars: int  # length of the original (before masking and clipping)
 
 
-def clip(cfg: Cfg, stats: Stats, text: str) -> Txt:
+def safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:120]
+
+
+def clip(cfg: Cfg, stats: Stats, text: str, where: str = "") -> Txt:
+    """Mask, then cut above --max-chars. A cut field keeps its FULL (masked) text in a file under
+    text_dir/<where> (where = "<session>/<id>-<field>") and says so in the span text. Nothing is lost."""
     orig = len(text)
     if cfg.mask and text:
         text = mask_text(text, stats)
     if len(text) > cfg.max_chars:
         stats.truncated += 1
-        text = text[: cfg.max_chars] + f"…[+{len(text) - cfg.max_chars} chars]"
+        stats.largest_cut = max(stats.largest_cut, len(text))
+        path = cfg.text_dir / f"{where}.txt" if where else None
+        if path and cfg.write_images:
+            try:
+                for d in (cfg.text_dir, path.parent):
+                    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    d.chmod(0o700)
+                data = text.encode("utf-8")
+                if not (path.is_file() and path.stat().st_size == len(data)):
+                    path.write_bytes(data)
+            except OSError:
+                path = None
+        where_txt = f"full text in {path}" if path else "full text not saved"
+        text = text[: cfg.max_chars] + f"…[+{len(text) - cfg.max_chars} chars, {where_txt}]"
     return Txt(text, orig)
 
 
@@ -325,6 +348,10 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
     pending: list[Inp] = []
     turn: Turn | None = None
     prior = 0
+
+    def w(name: str) -> str:
+        return f"{safe(session_id)}/{safe(name)}"
+
     for r in read_rows(path):
         ts = to_ns(as_str(r.get("timestamp")))
         if ts:
@@ -337,19 +364,24 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         p.branch = p.branch or as_str(r.get("gitBranch"))
         p.cwd = p.cwd or as_str(r.get("cwd"))
         typ = as_str(r.get("type"))
+        if typ not in ("attachment", "user", "assistant"):
+            stats.skipped[f"record:{typ or 'none'}"] += 1
         if typ == "attachment":
             a = as_dict(r.get("attachment"))
             label = as_str(a.get("type")) or "attachment"
-            pending.append(Inp("user", f"attachment:{label}", clip(cfg, stats, attachment_text(a))))
+            pending.append(Inp("user", f"attachment:{label}", clip(cfg, stats, attachment_text(a), w(f"{as_str(r.get('uuid'))}-attachment"))))
         elif typ == "user":
             content = as_dict(r.get("message")).get("content")
             blocks = as_list(content)
+            for b in blocks:
+                if as_dict(b).get("type") not in ("text", "tool_result", "image"):
+                    stats.skipped[f"user_block:{as_str(as_dict(b).get('type')) or 'none'}"] += 1
             results = [as_dict(b) for b in blocks if as_dict(b).get("type") == "tool_result"]
             texts = [as_str(as_dict(b).get("text")) for b in blocks if as_dict(b).get("type") == "text"]
             for b in results:
                 tid = as_str(b.get("tool_use_id"))
                 rtext, rimgs = result_content(cfg, stats, session_id, tid, b.get("content"))
-                t = clip(cfg, stats, rtext)
+                t = clip(cfg, stats, rtext, w(f"{tid}-result"))
                 p.results[tid] = ToolRes(t, b.get("is_error") is True, ts, rimgs)
                 pending.append(Inp("tool", f"tool_result:{tid}", t, rimgs))
             text = content if isinstance(content, str) else "\n".join(texts)
@@ -358,16 +390,16 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             user_imgs = [i for i in uimgs if i]
             if r.get("isCompactSummary") is True or r.get("isMeta") is True:
                 if text:
-                    pending.append(Inp("user", "meta", clip(cfg, stats, text)))
+                    pending.append(Inp("user", "meta", clip(cfg, stats, text, w(f"{as_str(r.get('uuid'))}-meta"))))
             elif text and not results:
-                t = clip(cfg, stats, text)
+                t = clip(cfg, stats, text, w(f"{as_str(r.get('uuid'))}-prompt"))
                 ids = list(dict.fromkeys(TASK_RE.findall(text)))
                 turn = Turn(ts, ts, t, ids, key=f"turn:{as_str(r.get('uuid')) or len(p.turns)}")
                 p.turns.append(turn)
                 stats.turns += 1
                 pending.append(Inp("user", "typed", t))
             elif text:
-                pending.append(Inp("user", "typed", clip(cfg, stats, text)))
+                pending.append(Inp("user", "typed", clip(cfg, stats, text, w(f"{as_str(r.get('uuid'))}-prompt"))))
             if user_imgs:
                 pending.append(Inp("user", "image", Txt("\n".join(image_marker(i) for i in user_imgs), 0), user_imgs))
         elif typ == "assistant":
@@ -405,15 +437,17 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                 bd = as_dict(b)
                 bt = as_str(bd.get("type"))
                 if bt == "text":
-                    msg.texts.append(clip(cfg, stats, as_str(bd.get("text"))))
+                    msg.texts.append(clip(cfg, stats, as_str(bd.get("text")), w(f"{mid}-text{len(msg.texts)}")))
                 elif bt == "thinking":
                     s = as_str(bd.get("thinking"))
-                    msg.thinking.append(clip(cfg, stats, s) if s else None)
+                    msg.thinking.append(clip(cfg, stats, s, w(f"{mid}-thinking{len(msg.thinking)}")) if s else None)
                 elif bt == "tool_use":
                     tid = as_str(bd.get("id"))
                     if all(t.id != tid for t in msg.tools):
                         args = json.dumps(bd.get("input"), ensure_ascii=False, default=str)
-                        msg.tools.append(ToolUse(tid, as_str(bd.get("name")), clip(cfg, stats, args)))
+                        msg.tools.append(ToolUse(tid, as_str(bd.get("name")), clip(cfg, stats, args, w(f"{tid}-input"))))
+                else:
+                    stats.skipped[f"block:{bt or 'none'}"] += 1
     for t in p.turns:
         for m in t.msgs:
             m.end = stamps[m.last_pos + 1] if m.last_pos + 1 < len(stamps) else stamps[m.last_pos]
@@ -544,7 +578,7 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     calls = "\n".join(f"{tu.name}({tu.args.text})" for tu in m.tools)
     a["output.value"] = (reply + ("\n" if reply and calls else "") + calls) or "(empty)"
     a["thinking.blocks"] = len(m.thinking)
-    a["thinking.value"] = "\n".join(x.text for x in m.thinking if x) if any(m.thinking) else "(not stored)"
+    a["thinking.value"] = "\n".join(x.text for x in m.thinking if x) if any(m.thinking) else "(not stored by Claude Code)"
     return a
 
 
@@ -868,6 +902,8 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.images_path_only += st.images_path_only
         tot.stats.images_bytes += st.images_bytes
         tot.stats.images_bad += st.images_bad
+        tot.stats.largest_cut = max(tot.stats.largest_cut, st.largest_cut)
+        tot.stats.skipped.update(st.skipped)
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -889,6 +925,7 @@ def print_totals(tot: Totals) -> None:
           f"truncated_fields={tot.stats.truncated} masked={dict(tot.stats.masked)} biggest={tot.biggest}")
     s = tot.stats
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
+    print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
     if n:
         print("TURNS by task.id.source: " + ", ".join(f"{k}={v} ({v / n:.0%})" for k, v in tot.by_source.most_common()))
@@ -908,7 +945,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--no-subagents", action="store_true")
     ap.add_argument("--subagents-only", action="store_true")
-    ap.add_argument("--max-chars", type=int, default=8000)
+    ap.add_argument("--max-chars", type=int, default=100_000, help="longer text is cut in the span; the full text goes to --text-dir")
+    ap.add_argument("--text-dir", type=Path, default=TEXT_DIR)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-mask", action="store_true")
     ap.add_argument("--force", action="store_true", help="redo files from the start (Phoenix keeps the first copy of each span id, so this adds nothing)")
@@ -921,7 +959,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
     ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
     a = ap.parse_args(argv)
-    cfg = Cfg(a.max_chars, not a.no_mask, a.image_dir, not a.dry_run, a.image_inline_kb)
+    cfg = Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
+              write_images=not a.dry_run, inline_kb=a.image_inline_kb)
     files, task_map = load_state(a.state)
     while True:
         if a.sync_backup:
