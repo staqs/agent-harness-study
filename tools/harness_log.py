@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import sys
 from dataclasses import dataclass, field
@@ -356,6 +357,23 @@ def map_tasks(root: Path) -> dict[str, dict[str, int]]:
     return out
 
 
+def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str) -> dict[str, object]:
+    """Record one coin flip per task BEFORE the task starts. HIGH risk never flips. One flip per task."""
+    risk = risk.upper()
+    if risk not in ("LOW", "MEDIUM", "HIGH"):
+        raise SystemExit(f"risk must be LOW, MEDIUM or HIGH, got {risk}")
+    if risk == "HIGH":
+        raise SystemExit("HIGH tasks get the full process; they are never randomized")
+    done = arms_path.read_text(encoding="utf-8").splitlines() if arms_path.exists() else []
+    if any(json.loads(line).get("task_id") == task for line in done if line.strip()):
+        raise SystemExit(f"{task} already flipped; one flip per task")
+    rec: dict[str, object] = {"task_id": task, "risk_class": risk, "arm": rng.choice(["optional_steps_on", "optional_steps_off"]),
+                              "flipped_at": now}
+    with arms_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    return rec
+
+
 def emit(data: dict[str, object], out: str | None) -> None:
     text = json.dumps(data, indent=2, sort_keys=True)
     print(text)
@@ -373,7 +391,10 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip"])
+    ap.add_argument("--task")
+    ap.add_argument("--risk")
+    ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--out")
     ap.add_argument("--days", type=int, default=7, help="sessions: last-activity window")
@@ -411,6 +432,10 @@ def main(argv: list[str]) -> int:
         emit({"window_days": None if a.all else a.days, "per_session": per_session,
               "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
               "total_dollars": dollars(total)}, a.out)
+    elif a.command == "flip":
+        if not a.task or not a.risk:
+            raise SystemExit("flip needs --task and --risk")
+        emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
     elif a.command == "by-day":
         emit({"days": by_day(a.root, a.days)}, a.out)
     else:

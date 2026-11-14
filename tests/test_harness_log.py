@@ -131,3 +131,17 @@ def test_dollars_hand_computed_and_unpriced_listed() -> None:
 def test_longest_prefix_wins() -> None:
     assert h.price_of("claude-opus-5-5") == (4.0, 20.0, 0.20, 5.0)
     assert h.price_of("claude-opus-5") == (5.0, 25.0, 0.50, 6.25)
+
+
+def test_flip_records_once_and_refuses_high(tmp_path: Path) -> None:
+    import random
+    import pytest
+    arms = tmp_path / "arms.jsonl"
+    rec = h.flip("task", "low", arms, random.Random(1), "2026-01-01T00:00:00Z")
+    assert rec["arm"] in ("optional_steps_on", "optional_steps_off")
+    assert len(arms.read_text().splitlines()) == 1
+    with pytest.raises(SystemExit):
+        h.flip("task", "LOW", arms, random.Random(2), "x")
+    with pytest.raises(SystemExit):
+        h.flip("task", "HIGH", arms, random.Random(2), "x")
+    assert len(arms.read_text().splitlines()) == 1
