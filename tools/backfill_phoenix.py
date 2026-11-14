@@ -37,6 +37,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -791,7 +792,21 @@ def trace_id_of(rel: str, key: str = "root") -> int:
     return int.from_bytes(hashlib.sha256(f"trace|{rel}|{key}".encode()).digest()[:16], "big") or 1
 
 
-def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
+class Count503(logging.Handler):
+    """Counts the exporter's own 'Service Unavailable' retry messages (Phoenix answers 503 when its queue is full)."""
+    n = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "Service Unavailable" in record.getMessage():
+            Count503.n += 1
+
+
+SEND_BATCH = 128  # spans per POST; Phoenix queues ingestion and answers 503 when behind
+SEND_PAUSE = 0.15  # seconds after each successful POST
+BACKOFF = (5, 15, 45)  # seconds after a failed POST (on top of the exporter's own retries)
+
+
+def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000) -> int:
     """Send spans (one trace per file, deterministic ids). Returns spans the exporter reported as sent."""
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -815,16 +830,17 @@ def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000
 
     class Retrying(OTLPSpanExporter):
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-            for attempt in range(3):
+            for wait in BACKOFF:
                 if super().export(spans) == SpanExportResult.SUCCESS:
                     sent[0] += len(spans)
+                    time.sleep(SEND_PAUSE)
                     return SpanExportResult.SUCCESS
-                time.sleep(1 + attempt)
+                time.sleep(wait)
             return SpanExportResult.FAILURE
 
     provider = TracerProvider(resource=Resource.create({"openinference.project.name": PROJECT, "service.name": PROJECT}),
                               span_limits=SpanLimits(max_span_attributes=100_000), id_generator=Fixed())
-    provider.add_span_processor(BatchSpanProcessor(Retrying(endpoint=endpoint), max_queue_size=8192, max_export_batch_size=512))
+    provider.add_span_processor(BatchSpanProcessor(Retrying(endpoint=endpoint), max_queue_size=8192, max_export_batch_size=SEND_BATCH))
     tracer = provider.get_tracer("backfill_phoenix")
     for i, sp in enumerate(plans):
         ctx = None
@@ -924,6 +940,7 @@ def print_totals(tot: Totals) -> None:
           f"turns={tot.stats.turns} model_calls={tot.stats.msgs} deduped_lines={tot.stats.deduped} "
           f"truncated_fields={tot.stats.truncated} masked={dict(tot.stats.masked)} biggest={tot.biggest}")
     s = tot.stats
+    print(f"EXPORT 503 answers seen by the exporter={Count503.n}")
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
@@ -962,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
               write_images=not a.dry_run, inline_kb=a.image_inline_kb)
     files, task_map = load_state(a.state)
+    logging.getLogger("opentelemetry").addHandler(Count503())
     while True:
         if a.sync_backup:
             subprocess.run(["rsync", "-a", f"{a.live_root}/", f"{a.root}/"], check=True)
