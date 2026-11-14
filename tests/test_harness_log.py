@@ -273,3 +273,38 @@ def test_price_rows_match_the_skill_pricing() -> None:
     assert h.price_of("claude-sonnet-5-5") == (2.0, 10.0, 0.20, 2.5)
     assert h.price_of("claude-opus-4-8") == (5.0, 25.0, 0.50, 6.25)
     assert h.price_of("claude-sonnet-5-5[1m]") == h.price_of("claude-sonnet-5-5")
+
+
+def _reason_run(tmp_path: Path, name: str, brief: str, first_text: str | None, tool_after: bool = True) -> None:
+    import json
+    rows: list[dict[str, object]] = [{"type": "user", "timestamp": "2026-11-13T09:00:00Z", "message": {"content": brief}}]
+    if first_text is not None:
+        rows.append({"type": "assistant", "timestamp": "2026-11-13T09:00:01Z", "message": {
+            "id": "m1", "model": "claude-sonnet-5", "usage": {"output_tokens": 40}, "content": [{"type": "text", "text": first_text}]}})
+    if tool_after:
+        rows.append({"type": "assistant", "timestamp": "2026-11-13T09:00:02Z", "message": {
+            "id": "m2", "model": "claude-sonnet-5", "usage": {"output_tokens": 10},
+            "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}})
+    d = tmp_path / "s" / "subagents"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"agent-{name}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (tmp_path / "s.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "x"}}) + "\n")
+
+
+def test_reasoning_check_counts_plans_by_kind_and_day(tmp_path: Path) -> None:
+    _reason_run(tmp_path, "a", "Kind: build-medium\nDo X", "Task.\n1. read\n2. edit\n3. test")
+    _reason_run(tmp_path, "b", "no kind line here", "I will just do it.")
+    _reason_run(tmp_path, "c", "Kind: build-medium", None)                       # tool call first, no text
+    _reason_run(tmp_path, "d", "Kind: search", "x", tool_after=False)             # no tool call at all
+    out = h.reasoning_check(tmp_path, 7, today="2026-11-13")
+    allr = out["all"]
+    assert isinstance(allr, dict) and allr["runs"] == 4 and allr["with_tool_call"] == 3
+    assert allr["numbered_plan_before_first_tool"] == 1 and allr["text_before_first_tool"] == 2
+    bk = out["by_kind"]
+    assert isinstance(bk, dict)
+    assert set(bk) == {"build-medium", "unknown", "search"}
+    assert bk["build-medium"]["runs"] == 2 and bk["build-medium"]["numbered_plan_before_first_tool"] == 1
+    assert bk["build-medium"]["median_output_tokens_before_first_tool"] == 30.0   # runs a: 40+10=50, c: 10; median of 50 and 10
+    bd = out["by_day"]
+    assert isinstance(bd, dict) and list(bd) == ["2026-11-13"]                                  
+    assert "Task." not in str(out)                                                  # counts only, never text

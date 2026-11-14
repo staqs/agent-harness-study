@@ -600,6 +600,100 @@ def recall(path: Path, query: str, limit: int = 5, width: int = 90) -> list[dict
     return hits[-limit:][::-1]
 
 
+KIND_RE = re.compile(r"(?m)^\s*Kind:\s*(\S+)")
+PLAN_1 = re.compile(r"(?m)^\s*1\.")
+PLAN_2 = re.compile(r"(?m)^\s*2\.")
+
+
+@dataclass
+class RunReason:
+    kind: str                 # brief's "Kind:" line, else "unknown"
+    day: str                  # UTC date of the first record
+    has_tool_call: bool
+    text_before_tool: bool    # an assistant text block came before the first tool call
+    numbered_plan: bool       # that first text block has lines starting "1." and "2."
+    output_tokens_before_tool: int
+
+
+def reasoning_of_run(rows: list[dict[str, object]]) -> RunReason | None:
+    """One subagent run: did the first assistant text block before the first tool call hold a numbered plan?
+    Counts only; the text is matched in memory and never returned. None if the run has no user brief."""
+    brief = next((t for r in rows for t in user_texts(r)), None)
+    if brief is None:
+        return None
+    km = KIND_RE.search(brief)
+    stamps = [as_str(r.get("timestamp")) for r in rows if r.get("timestamp")]
+    first_text: str | None = None
+    tool_mid = ""
+    order: list[str] = []
+    for r in rows:
+        if r.get("type") != "assistant":
+            continue
+        m = as_dict(r.get("message"))
+        mid = as_str(m.get("id")) or as_str(r.get("uuid"))
+        if mid not in order:
+            order.append(mid)
+        for b in as_list(m.get("content")):
+            bd = as_dict(b)
+            if bd.get("type") == "text" and first_text is None and as_str(bd.get("text")).strip():
+                first_text = as_str(bd.get("text"))
+            elif bd.get("type") == "tool_use":
+                tool_mid = mid
+                break
+        if tool_mid:
+            break
+    msgs = messages_of(rows)
+    before = order[: order.index(tool_mid) + 1] if tool_mid else order
+    tokens = sum(msgs[mid].usage["output_tokens"] for mid in before if mid in msgs)
+    plan = first_text is not None and bool(PLAN_1.search(first_text)) and bool(PLAN_2.search(first_text))
+    return RunReason(km.group(1) if km else "unknown", min(stamps)[:10] if stamps else "", bool(tool_mid),
+                     first_text is not None, plan, tokens)
+
+
+def median_int(xs: list[int]) -> float:
+    ys = sorted(xs)
+    n = len(ys)
+    return 0.0 if n == 0 else float(ys[n // 2]) if n % 2 else (ys[n // 2 - 1] + ys[n // 2]) / 2
+
+
+def meta_agent_type(fp: Path) -> str:
+    mp = fp.with_name(fp.stem + ".meta.json")
+    if not mp.exists():
+        return "unknown"
+    try:
+        return as_str(as_dict(json.loads(mp.read_text(encoding="utf-8"))).get("agentType")) or "unknown"
+    except json.JSONDecodeError:
+        return "unknown"
+
+
+def reasoning_check(root: Path, days: int | None, today: str | None = None,
+                    agent_type: str | None = None) -> dict[str, object]:
+    """Counts per brief Kind and per day over subagent runs (step C6 of tracker/plans/task.md in the workspace)."""
+    keys = set(window_keys(days, today)) if days is not None else None
+    runs: list[RunReason] = []
+    for p in session_files(root):
+        for sp in subagent_paths(p):
+            if agent_type and meta_agent_type(sp) != agent_type:
+                continue
+            r = reasoning_of_run(list(read_lines(sp)))
+            if r is not None and (keys is None or r.day in keys):
+                runs.append(r)
+
+    def summarize(rs: list[RunReason]) -> dict[str, object]:
+        with_tool = [x for x in rs if x.has_tool_call]
+        return {"runs": len(rs), "with_tool_call": len(with_tool),
+                "text_before_first_tool": sum(1 for x in with_tool if x.text_before_tool),
+                "numbered_plan_before_first_tool": sum(1 for x in with_tool if x.numbered_plan),
+                "median_output_tokens_before_first_tool": median_int([x.output_tokens_before_tool for x in with_tool])}
+
+    kinds = sorted({x.kind for x in runs})
+    dates = sorted({x.day for x in runs})
+    return {"window_days": days, "agent_type": agent_type, "all": summarize(runs),
+            "by_kind": {k: summarize([x for x in runs if x.kind == k]) for k in kinds},
+            "by_day": {d: summarize([x for x in runs if x.day == d]) for d in dates},
+            "note": "counts only; plan = first text block before the first tool call has lines starting 1. and 2."}
+
+
 def emit(data: dict[str, object], out: str | None) -> None:
     text = json.dumps(data, indent=2, sort_keys=True)
     print(text)
@@ -617,10 +711,11 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall", "reasoning-check"])
     ap.add_argument("--query", help="recall: text to find")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--session", help="context: session id prefix")
+    ap.add_argument("--agent-type", help="reasoning-check: only runs whose meta agentType matches")
     ap.add_argument("--task")
     ap.add_argument("--risk")
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
@@ -677,6 +772,8 @@ def main(argv: list[str]) -> int:
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")
         emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
+    elif a.command == "reasoning-check":
+        emit(reasoning_check(a.root, None if a.all else days7, None, a.agent_type), a.out)
     elif a.command == "by-day":
         emit({"files_read": files_read(a.root), "days": by_day(a.root, days7)}, a.out)
     else:
