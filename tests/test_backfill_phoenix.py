@@ -63,7 +63,9 @@ def test_llm_span_openinference_fields() -> None:
     assert a["llm.output_messages.0.message.tool_calls.1.tool_call.function.name"] == "Agent"
     # inputs: typed text plus the two attachments
     assert a["llm.input_messages.0.message.role"] == "user"
+    assert a["llm.input_messages.1.message.role"] == "system"  # injected attachment, not conversation
     assert "attachment:skill_listing" in str(a["llm.input_messages.2.message.content"])
+    assert a["attachment.count"] == 2 and a["attachment.types"] == "date,skill_listing"
     assert a["thinking.value"] == "I should read the file\n" or a["thinking.value"] == "I should read the file"
     assert a["thinking.blocks"] == 2
 
@@ -305,3 +307,10 @@ def test_turn_ends_at_last_work_not_at_next_prompt() -> None:
     assert t2.attrs["idle_before_ms"] == 52900  # 10:01:00.000 minus 10:00:07.100
     msg_b = [p for p in plans if p.name == "llm_request"][1]
     assert msg_b.end == b.to_ns("2026-11-01T10:00:07.100Z")
+
+
+def test_environment_attachment_is_one_line() -> None:
+    a = {"type": "environment", "snapshot": {"workingDirectory": "/new"},
+         "changes": [{"field": "workingDirectory", "from": "/old"}, {"field": "shell", "from": "sh"}]}
+    assert b.attachment_text(a) == "cwd: /new (was /old) [shell changed]"
+    assert b.attachment_text({"type": "environment", "snapshot": {"workingDirectory": "/x"}}) == "cwd: /x"

@@ -121,6 +121,7 @@ class Stats:
     images_bytes: int = 0
     images_bad: int = 0
     largest_cut: int = 0
+    attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
 
 
@@ -336,7 +337,22 @@ def result_content(cfg: Cfg, stats: Stats, session_id: str, tid: str, content: o
     return "\n".join(parts), imgs
 
 
+def environment_line(a: dict[str, object]) -> str:
+    """Claude Code's 'Environment update' note, as one line: cwd: <path> (was <path>)."""
+    snap = as_dict(a.get("snapshot"))
+    line = f"cwd: {as_str(snap.get('workingDirectory'))}"
+    for ch in as_list(a.get("changes")):
+        c = as_dict(ch)
+        if c.get("field") == "workingDirectory":
+            line += f" (was {as_str(c.get('from'))})"
+        elif c.get("field"):
+            line += f" [{as_str(c.get('field'))} changed]"
+    return line
+
+
 def attachment_text(a: dict[str, object]) -> str:
+    if a.get("type") == "environment":
+        return environment_line(a)
     for k in ("content", "text", "prompt", "snippet", "context", "systemPrompt"):
         v = a.get(k)
         if isinstance(v, str) and v:
@@ -371,7 +387,9 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         if typ == "attachment":
             a = as_dict(r.get("attachment"))
             label = as_str(a.get("type")) or "attachment"
-            pending.append(Inp("user", f"attachment:{label}", clip(cfg, stats, attachment_text(a), w(f"{as_str(r.get('uuid'))}-attachment"))))
+            stats.attach[label] += 1
+            # injected by Claude Code, not typed by the operator or written by the model: role "system"
+            pending.append(Inp("system", f"attachment:{label}", clip(cfg, stats, attachment_text(a), w(f"{as_str(r.get('uuid'))}-attachment"))))
         elif typ == "user":
             content = as_dict(r.get("message")).get("content")
             blocks = as_list(content)
@@ -563,6 +581,9 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
         "input.mime_type": "text/plain",
         "output.mime_type": "text/plain",
         "input.messages.total": len(m.inputs),
+        "attachment.count": sum(1 for i in m.inputs if i.label.startswith("attachment:")),
+        "attachment.types": ",".join(sorted({i.label.split(":", 1)[1] for i in m.inputs if i.label.startswith("attachment:")})),
+        "context.kind.system_injected": "attachment:* inputs (role system)",
     }
     a.update(task_attrs(t))
     for i, inp in enumerate(m.inputs[:MAX_MSGS]):
@@ -936,6 +957,7 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.images_bad += st.images_bad
         tot.stats.largest_cut = max(tot.stats.largest_cut, st.largest_cut)
         tot.stats.skipped.update(st.skipped)
+        tot.stats.attach.update(st.attach)
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -958,6 +980,7 @@ def print_totals(tot: Totals) -> None:
     s = tot.stats
     print(f"EXPORT 503 answers seen by the exporter={Count503.n}")
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
+    print(f"ATTACHMENT types kept as system input={dict(s.attach.most_common())}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
     if n:
