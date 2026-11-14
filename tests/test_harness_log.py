@@ -266,3 +266,10 @@ def test_compactions_and_by_day_report_the_same_total(tmp_path: Path) -> None:
     assert t["deduplicated_events"] == by_day_total == 2          # main 1 + subagent 1 (the old one is outside the window)
     assert t["by_side"] == {"main": 1, "subagents": 1}
     assert h.compaction_totals(tmp_path, None)["deduplicated_events"] == 3   # all time includes the old event
+
+
+def test_price_rows_match_the_skill_pricing() -> None:
+    # claude-api skill: Sonnet 5.5 is "$2 / $10 per MTok, cache reads $0.20"; Opus 4.8 is $5 / $25 (cache read 0.1x, write 1.25x)
+    assert h.price_of("claude-sonnet-5-5") == (2.0, 10.0, 0.20, 2.5)
+    assert h.price_of("claude-opus-4-8") == (5.0, 25.0, 0.50, 6.25)
+    assert h.price_of("claude-sonnet-5-5[1m]") == h.price_of("claude-sonnet-5-5")

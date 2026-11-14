@@ -30,7 +30,8 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache
 # Transcripts split writes in usage.cache_creation (ephemeral_5m_input_tokens, ephemeral_1h_input_tokens). When only the
 # flat cache_creation_input_tokens exists it is priced as 5m (lower bound) and counted as "unsplit".
 # Longest model id prefix wins. claude-haiku-5-5 is tiered by prompt size; the up-to-100k tier is used (lower bound).
-# claude-fable-5-2 is not in the skill: its row is kept from the 2026-11-13 pricing-page read, not re-verified.
+# claude-opus-4 prefix = 4.5 to 4.8 at $5/$25 (cache read 0.50, write 6.25: matches the skill). The retired opus-4-0 / 4-1 ($15/$75)
+# never appear in transcripts and have no row. claude-fable-5-2 is not in the skill: its row is kept from the 2026-11-13 pricing-page read, not re-verified.
 CACHE_1H_MULT = 2.0
 PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
@@ -39,7 +40,7 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-opus-5-5": (4.0, 20.0, 0.20, 5.0),
     "claude-opus-5": (5.0, 25.0, 0.50, 6.25),
     "claude-opus-4": (5.0, 25.0, 0.50, 6.25),
-    "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.20, 2.5),   # cache read $0.20 per the skill (was 0.10, wrong)
     "claude-sonnet-5": (2.0, 10.0, 0.20, 2.5),
     "claude-sonnet-4": (3.0, 15.0, 0.30, 3.75),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
