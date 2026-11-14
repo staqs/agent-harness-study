@@ -216,3 +216,64 @@ def test_one_trace_per_turn_and_no_orphans(tmp_path: Path) -> None:
         sent_keys |= {x.key for x in out}
         for x in out:
             assert x.parent_key is None or x.parent_key in sent_keys
+
+
+PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+
+
+def image_session(tmp_path: Path) -> Path:
+    import json
+    rows = [
+        {"type": "user", "timestamp": "2026-11-01T10:00:01.000Z", "uuid": "u1", "message": {"role": "user", "content": [
+            {"type": "text", "text": "look at this"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}}]}},
+        {"type": "assistant", "timestamp": "2026-11-01T10:00:02.000Z", "message": {"id": "m1", "model": "claude-sonnet-5-5", "usage": {}, "content": [
+            {"type": "tool_use", "id": "toolu_I", "name": "Read", "input": {}}]}},
+        {"type": "user", "timestamp": "2026-11-01T10:00:03.000Z", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_I", "content": [
+                {"type": "text", "text": "caption text"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64}}]}]}},
+        {"type": "assistant", "timestamp": "2026-11-01T10:00:04.000Z", "message": {"id": "m2", "model": "claude-sonnet-5-5", "usage": {}, "content": [{"type": "text", "text": "ok"}]}},
+    ]
+    f = tmp_path / "img.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return f
+
+
+def test_images_decoded_inlined_and_text_kept(tmp_path: Path) -> None:
+    f = image_session(tmp_path)
+    st = b.Stats()
+    cfg = b.Cfg(image_dir=tmp_path / "imgs", write_images=True)
+    job = b.Job(f, "img.jsonl", "img", False)
+    plans = b.build_plan(job, cfg, st, {})
+    assert st.images_inlined == 2 and st.images_path_only == 0
+    saved = sorted((tmp_path / "imgs" / "img").iterdir())
+    assert [x.name for x in saved] == ["toolu_I-0.png", "user-0.png"]
+    assert saved[0].read_bytes()[:4] == b"\x89PNG"
+    assert (tmp_path / "imgs" / "img").stat().st_mode & 0o777 == 0o700
+    tool = next(p for p in plans if p.name == "tool Read")
+    out = str(tool.attrs["output.value"])
+    assert out.startswith("caption text\n[image: ") and "toolu_I-0.png" in out and tool.attrs["output.images"] == 1
+    llms = [p for p in plans if p.name == "llm_request"]
+    a = llms[1].attrs  # second call: its new input is the tool result (text part + image part)
+    assert a["llm.input_messages.0.message.contents.0.message_content.type"] == "text"
+    assert "caption text" in str(a["llm.input_messages.0.message.contents.0.message_content.text"])
+    assert a["llm.input_messages.0.message.contents.1.message_content.type"] == "image"
+    assert str(a["llm.input_messages.0.message.contents.1.message_content.image.image.url"]).startswith("data:image/png;base64,")
+    first = llms[0].attrs  # the pasted user image
+    assert any(k.endswith("message_content.image.image.url") for k in first)
+    # idempotent rerun
+    mtime = saved[0].stat().st_mtime_ns
+    b.build_plan(job, cfg, b.Stats(), {})
+    assert saved[0].stat().st_mtime_ns == mtime
+
+
+def test_large_image_is_path_only_and_dry_run_writes_nothing(tmp_path: Path) -> None:
+    f = image_session(tmp_path)
+    st = b.Stats()
+    job = b.Job(f, "img.jsonl", "img", False)
+    cfg = b.Cfg(image_dir=tmp_path / "imgs2", write_images=False, inline_kb=0)
+    plans = b.build_plan(job, cfg, st, {})
+    assert st.images_inlined == 0 and st.images_path_only == 2 and not (tmp_path / "imgs2").exists()
+    llm = [p for p in plans if p.name == "llm_request"][1]
+    url = str(llm.attrs["llm.input_messages.0.message.contents.1.message_content.image.image.url"])
+    assert url.startswith("file://") and "toolu_I-0.png" in url

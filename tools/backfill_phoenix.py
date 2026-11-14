@@ -33,8 +33,11 @@ Everything else (task.*, tool_use_id, parent.*, *_tokens, thinking.value ...) is
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,6 +51,7 @@ from typing import Iterator, Sequence
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
 LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
 DEFAULT_ENDPOINT = "http://127.0.0.1:6016/v1/traces"
+IMAGE_DIR = Path.home() / "Documents/agent-logs/images"
 DEFAULT_STATE = Path.home() / "Documents/agent-logs/backfill-state.json"
 PROJECT = "claude-backfill"
 # Same regex as TASK_RE in tools/harness_log.py (copied, not imported; the plan asks for this form).
@@ -109,6 +113,10 @@ class Stats:
     deduped: int = 0  # repeated assistant lines folded into their first line
     turns: int = 0
     msgs: int = 0
+    images_inlined: int = 0
+    images_path_only: int = 0
+    images_bytes: int = 0
+    images_bad: int = 0
 
 
 def mask_text(text: str, stats: Stats) -> str:
@@ -131,6 +139,9 @@ def mask_text(text: str, stats: Stats) -> str:
 class Cfg:
     max_chars: int = 8000
     mask: bool = True
+    image_dir: Path = IMAGE_DIR
+    write_images: bool = False  # off in --dry-run: decoding is counted, nothing is written
+    inline_kb: int = 300
 
 
 @dataclass
@@ -153,10 +164,19 @@ def clip(cfg: Cfg, stats: Stats, text: str) -> Txt:
 
 
 @dataclass
+class Img:
+    path: str
+    media: str
+    size: int
+    data_uri: str  # empty when the image is above --image-inline-kb (path only)
+
+
+@dataclass
 class Inp:
     role: str
     label: str
     txt: Txt
+    images: list[Img] = field(default_factory=list)
 
 
 @dataclass
@@ -171,6 +191,7 @@ class ToolRes:
     txt: Txt
     is_error: bool
     ts: int
+    images: list[Img] = field(default_factory=list)
 
 
 @dataclass
@@ -225,16 +246,68 @@ def read_rows(path: Path) -> Iterator[dict[str, object]]:
                 yield d
 
 
-def block_text(content: object) -> str:
-    """A tool_result content is a string or a list of blocks."""
+EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+
+
+def save_image(cfg: Cfg, stats: Stats, session_id: str, tid: str, n: int, block: dict[str, object]) -> Img | None:
+    """Decode one base64 image block to <image_dir>/<session>/<tool_use_id>-<n>.<ext>. Never prints data."""
+    src = as_dict(block.get("source"))
+    data = as_str(src.get("data"))
+    media = as_str(src.get("media_type")) or "image/png"
+    if src.get("type") != "base64" or not data:
+        stats.images_bad += 1
+        return None
+    try:
+        raw = base64.b64decode(data, validate=False)
+    except (binascii.Error, ValueError):
+        stats.images_bad += 1
+        return None
+    path = cfg.image_dir / session_id / f"{tid or 'user'}-{n}.{EXT.get(media, 'bin')}"
+    if cfg.write_images:
+        try:
+            if not (path.is_file() and path.stat().st_size == len(raw)):
+                for d in (cfg.image_dir, path.parent):
+                    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    d.chmod(0o700)
+                path.write_bytes(raw)
+        except OSError:
+            stats.images_bad += 1
+            return None
+    stats.images_bytes += len(raw)
+    uri = ""
+    if len(raw) <= cfg.inline_kb * 1024:
+        uri = f"data:{media};base64,{data}"
+        stats.images_inlined += 1
+    else:
+        stats.images_path_only += 1
+    return Img(str(path), media, len(raw), uri)
+
+
+def image_marker(i: Img) -> str:
+    return f"[image: {i.path}, {i.media}, {i.size} bytes]"
+
+
+def result_content(cfg: Cfg, stats: Stats, session_id: str, tid: str, content: object) -> tuple[str, list[Img]]:
+    """A tool_result content is a string or a list of blocks (text and image). Text stays next to the images."""
     if isinstance(content, str):
-        return content
+        return content, []
     parts: list[str] = []
+    imgs: list[Img] = []
     for b in as_list(content):
         bd = as_dict(b)
         t = as_str(bd.get("type"))
-        parts.append(as_str(bd.get("text")) if t == "text" else f"[{t or 'block'}]")
-    return "\n".join(parts)
+        if t == "text":
+            parts.append(as_str(bd.get("text")))
+        elif t == "image":
+            img = save_image(cfg, stats, session_id, tid, len(imgs), bd)
+            if img:
+                imgs.append(img)
+                parts.append(image_marker(img))
+            else:
+                parts.append("[image: not decodable]")
+        else:
+            parts.append(f"[{t or 'block'}]")
+    return "\n".join(parts), imgs
 
 
 def attachment_text(a: dict[str, object]) -> str:
@@ -275,10 +348,14 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             texts = [as_str(as_dict(b).get("text")) for b in blocks if as_dict(b).get("type") == "text"]
             for b in results:
                 tid = as_str(b.get("tool_use_id"))
-                t = clip(cfg, stats, block_text(b.get("content")))
-                p.results[tid] = ToolRes(t, b.get("is_error") is True, ts)
-                pending.append(Inp("tool", f"tool_result:{tid}", t))
+                rtext, rimgs = result_content(cfg, stats, session_id, tid, b.get("content"))
+                t = clip(cfg, stats, rtext)
+                p.results[tid] = ToolRes(t, b.get("is_error") is True, ts, rimgs)
+                pending.append(Inp("tool", f"tool_result:{tid}", t, rimgs))
             text = content if isinstance(content, str) else "\n".join(texts)
+            uimgs = [save_image(cfg, stats, session_id, "user", n, as_dict(b))
+                     for n, b in enumerate(x for x in blocks if as_dict(x).get("type") == "image")]
+            user_imgs = [i for i in uimgs if i]
             if r.get("isCompactSummary") is True or r.get("isMeta") is True:
                 if text:
                     pending.append(Inp("user", "meta", clip(cfg, stats, text)))
@@ -291,6 +368,8 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                 pending.append(Inp("user", "typed", t))
             elif text:
                 pending.append(Inp("user", "typed", clip(cfg, stats, text)))
+            if user_imgs:
+                pending.append(Inp("user", "image", Txt("\n".join(image_marker(i) for i in user_imgs), 0), user_imgs))
         elif typ == "assistant":
             m = as_dict(r.get("message"))
             mid = as_str(m.get("id")) or as_str(r.get("uuid"))
@@ -441,8 +520,18 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     }
     a.update(task_attrs(t))
     for i, inp in enumerate(m.inputs[:MAX_MSGS]):
-        a[f"llm.input_messages.{i}.message.role"] = inp.role
-        a[f"llm.input_messages.{i}.message.content"] = f"[{inp.label}] {inp.txt.text}"
+        base = f"llm.input_messages.{i}.message"
+        a[f"{base}.role"] = inp.role
+        if inp.images:
+            # OpenInference multi-part message: one text part, then one image part per image
+            # (message_content.type "image", message_content.image.image.url = data URI when small).
+            a[f"{base}.contents.0.message_content.type"] = "text"
+            a[f"{base}.contents.0.message_content.text"] = f"[{inp.label}] {inp.txt.text}"
+            for n, img in enumerate(inp.images, start=1):
+                a[f"{base}.contents.{n}.message_content.type"] = "image"
+                a[f"{base}.contents.{n}.message_content.image.image.url"] = img.data_uri or f"file://{img.path}"
+        else:
+            a[f"{base}.content"] = f"[{inp.label}] {inp.txt.text}"
     a["input.value"] = "\n\n".join(f"[{i.label}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
     reply = "\n".join(x.text for x in m.texts)
     a["llm.output_messages.0.message.role"] = "assistant"
@@ -496,6 +585,7 @@ def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind
                 put_text(xa, "input.value", tu.args)
                 if res:
                     put_text(xa, "output.value", res.txt)
+                    xa["output.images"] = len(res.images)
                 end = res.ts if res and res.ts >= m.start else m.end
                 spans.append(SpanPlan(f"tool {tu.name}", "TOOL", xa, m.start, end, f"tool:{tu.id}", lk,
                                       bool(res and res.is_error), tk))
@@ -774,6 +864,10 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.deduped += st.deduped
         tot.stats.turns += st.turns
         tot.stats.msgs += st.msgs
+        tot.stats.images_inlined += st.images_inlined
+        tot.stats.images_path_only += st.images_path_only
+        tot.stats.images_bytes += st.images_bytes
+        tot.stats.images_bad += st.images_bad
         if job.is_sub:
             tot.subs += 1
         for tp in fp.turns:
@@ -793,6 +887,8 @@ def print_totals(tot: Totals) -> None:
           f"spans_planned={tot.planned} spans_sent={tot.sent} held_back={tot.held} "
           f"turns={tot.stats.turns} model_calls={tot.stats.msgs} deduped_lines={tot.stats.deduped} "
           f"truncated_fields={tot.stats.truncated} masked={dict(tot.stats.masked)} biggest={tot.biggest}")
+    s = tot.stats
+    print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
     n = sum(tot.by_source.values())
     if n:
         print("TURNS by task.id.source: " + ", ".join(f"{k}={v} ({v / n:.0%})" for k, v in tot.by_source.most_common()))
@@ -821,9 +917,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--watch", action="store_true", help="loop: read new lines, send, sleep")
     ap.add_argument("--interval", type=float, default=20.0)
     ap.add_argument("--sync-backup", action="store_true", help="before each round run rsync -a (no --delete) from --live-root into --root")
+    ap.add_argument("--image-inline-kb", type=int, default=300, help="images up to this size go into the span as a data URI; larger ones keep the file path")
+    ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
     ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
     a = ap.parse_args(argv)
-    cfg = Cfg(a.max_chars, not a.no_mask)
+    cfg = Cfg(a.max_chars, not a.no_mask, a.image_dir, not a.dry_run, a.image_inline_kb)
     files, task_map = load_state(a.state)
     while True:
         if a.sync_backup:
