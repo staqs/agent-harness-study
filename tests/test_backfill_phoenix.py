@@ -34,7 +34,7 @@ def test_span_counts_and_dedupe() -> None:
     assert names.count("llm_request") == 3  # msg_A has 5 lines, msg_B 2, msg_C 1
     assert names.count("interaction") == 2
     assert names.count("tool Read") == 1 and names.count("tool Agent") == 1
-    assert len(plans) == 8
+    assert len(plans) == 7  # no session root: one trace per turn
     assert st.deduped == 5  # 8 assistant lines - 3 messages
 
 
@@ -170,9 +170,8 @@ def test_growing_file_each_span_sent_once(tmp_path: Path) -> None:
     fp1 = grown_plan(tmp_path, 11)  # up to the Agent tool_result: msg_A finished, msg_B not yet written
     out1, prog1 = b.select(fp1, b.Progress(), now, settle)
     keys1 = [s.key for s in out1]
-    assert keys1[0] == "root" and any(k.startswith("llm:msg_A") for k in keys1)
-    assert not any(k.startswith("turn:") for k in keys1)  # turn still open and recent
-    assert prog1.msgs == 1 and prog1.turns == 0
+    assert keys1[0].startswith("turn:") and "llm:msg_A" in keys1  # the turn span goes with its first call
+    assert prog1.msgs == 1 and prog1.turns == 1  # turn 2 not yet seen
     fp2 = grown_plan(tmp_path, 100)  # whole file
     later = b.to_ns("2026-11-01T11:00:00.000Z")
     out2, prog2 = b.select(fp2, prog1, later, settle)
@@ -186,7 +185,7 @@ def test_streaming_message_waits_for_settle(tmp_path: Path) -> None:
     fp = grown_plan(tmp_path, 9)  # msg_A still streaming: its last line is the last record
     just_after = b.to_ns("2026-11-01T10:00:04.000Z")
     out, prog = b.select(fp, b.Progress(), just_after, 30 * 10**9)
-    assert [s.key for s in out] == ["root"] and prog.msgs == 0
+    assert out == [] and prog.msgs == 0
     out, prog = b.select(fp, prog, just_after + 40 * 10**9, 30 * 10**9)  # 30 s passed, but a tool has no result
     assert prog.msgs == 0  # waits for tool results until a later call exists or 10 min pass
     out, prog = b.select(fp, prog, just_after + 700 * 10**9, 30 * 10**9)
@@ -197,3 +196,23 @@ def test_span_ids_are_deterministic() -> None:
     assert b.span_id_of("a.jsonl", "llm:x") == b.span_id_of("a.jsonl", "llm:x")
     assert b.span_id_of("a.jsonl", "llm:x") != b.span_id_of("b.jsonl", "llm:x")
     assert 0 < b.trace_id_of("a.jsonl") < 2**128
+
+
+def test_one_trace_per_turn_and_no_orphans(tmp_path: Path) -> None:
+    plans, _, _ = plan_main()
+    turns = [p for p in plans if p.name == "interaction"]
+    assert turns[0].trace_key != turns[1].trace_key and all(t.parent_key is None for t in turns)
+    by_key = {p.key: p for p in plans}
+    for p in plans:  # every span shares its parent's trace
+        if p.parent_key:
+            assert by_key[p.parent_key].trace_key == p.trace_key
+    assert b.trace_id_of("a", "turn:1") != b.trace_id_of("a", "turn:2")
+    # no selection ever sends a child whose parent was not sent in the same or an earlier selection
+    fp = grown_plan(tmp_path, 100)
+    sent_keys: set[str] = set()
+    prog = b.Progress()
+    for now in ("2026-11-01T10:00:04.000Z", "2026-11-01T10:00:20.000Z", "2026-11-01T10:30:00.000Z", "2026-11-01T12:00:00.000Z"):
+        out, prog = b.select(fp, prog, b.to_ns(now), 30 * 10**9)
+        sent_keys |= {x.key for x in out}
+        for x in out:
+            assert x.parent_key is None or x.parent_key in sent_keys

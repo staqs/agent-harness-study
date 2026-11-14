@@ -371,6 +371,7 @@ class SpanPlan:
     key: str  # stable inside one file; the span id is derived from (file, key)
     parent_key: str | None
     error: bool = False
+    trace_key: str = "root"  # spans with the same trace_key share one trace
 
 
 @dataclass
@@ -388,11 +389,11 @@ class TurnPlan:
 
 @dataclass
 class FilePlan:
-    root: SpanPlan
+    root: SpanPlan | None  # only subagent files have a root; a main file makes one trace per turn
     turns: list[TurnPlan]
 
     def flat(self) -> list[SpanPlan]:
-        out = [self.root]
+        out = [self.root] if self.root else []
         for t in self.turns:
             out.append(t.span)
             for m in t.msgs:
@@ -458,26 +459,33 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     return a
 
 
-def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind: str) -> FilePlan:
+def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind: str, per_turn_traces: bool) -> FilePlan:
+    """Main file: one trace per turn (root = the interaction), all sharing session.id, so Phoenix shows
+    one row per turn in Traces and one conversation in Sessions. Subagent file: one trace, root = the agent."""
     sid = p.session_id
-    ra: dict[str, AttrVal] = {"openinference.span.kind": kind, "session.id": sid,
-                              "git.branch": p.branch, "cwd": p.cwd, "first_timestamp_ns": p.first,
-                              "last_timestamp_ns": p.last}
-    ra.update(root_attrs)
-    root = SpanPlan(root_name, kind, ra, p.first, max(p.last, p.first), "root", None)
+    root: SpanPlan | None = None
+    if not per_turn_traces:
+        ra: dict[str, AttrVal] = {"openinference.span.kind": kind, "session.id": sid,
+                                  "git.branch": p.branch, "cwd": p.cwd, "first_timestamp_ns": p.first,
+                                  "last_timestamp_ns": p.last}
+        ra.update(root_attrs)
+        root = SpanPlan(root_name, kind, ra, p.first, max(p.last, p.first), "root", None)
     fp = FilePlan(root, [])
     for t in p.turns:
+        tk = t.key if per_turn_traces else "root"
         ta: dict[str, AttrVal] = {"openinference.span.kind": "CHAIN", "session.id": sid,
-                                  "task.ids": ",".join(t.ids), "input.mime_type": "text/plain"}
+                                  "task.ids": ",".join(t.ids), "input.mime_type": "text/plain",
+                                  "output.mime_type": "text/plain", "git.branch": p.branch, "cwd": p.cwd}
         ta.update(task_attrs(t))
         put_text(ta, "input.value", t.txt)
         last_reply = next((m for m in reversed(t.msgs) if m.texts), None)
         if last_reply:
             ta["output.value"] = "\n".join(x.text for x in last_reply.texts)
-        tp = TurnPlan(t, SpanPlan("interaction", "CHAIN", ta, t.start, max(t.end, t.start), t.key, "root"), [])
+        tp = TurnPlan(t, SpanPlan("interaction", "CHAIN", ta, t.start, max(t.end, t.start), t.key,
+                                  None if per_turn_traces else "root", trace_key=tk), [])
         for m in t.msgs:
             lk = f"llm:{m.mid}"
-            spans = [SpanPlan("llm_request", "LLM", llm_attrs(m, t, sid), m.start, m.end, lk, t.key)]
+            spans = [SpanPlan("llm_request", "LLM", llm_attrs(m, t, sid), m.start, m.end, lk, t.key, trace_key=tk)]
             for tu in m.tools:
                 res = p.results.get(tu.id)
                 xa: dict[str, AttrVal] = {"openinference.span.kind": "TOOL", "session.id": sid,
@@ -490,7 +498,7 @@ def plan_session(p: Parsed, root_attrs: dict[str, AttrVal], root_name: str, kind
                     put_text(xa, "output.value", res.txt)
                 end = res.ts if res and res.ts >= m.start else m.end
                 spans.append(SpanPlan(f"tool {tu.name}", "TOOL", xa, m.start, end, f"tool:{tu.id}", lk,
-                                      bool(res and res.is_error)))
+                                      bool(res and res.is_error), tk))
             tp.msgs.append(MsgPlan(m, spans))
         fp.turns.append(tp)
     return fp
@@ -515,36 +523,45 @@ def select(fp: FilePlan, prog: Progress, now_ns: int, settle_ns: int, wait_tool_
 
     A model call is sent when a later record shows it finished (or settle seconds passed since its
     last line) AND its tool calls have results (or a later model call exists, or 10 minutes passed).
-    A turn is sent when all its calls are sent and it is closed (a later turn exists) or quiet.
-    The root is sent once, with the end time known at that moment (it is not updated afterwards).
+    A turn span is sent together with its first model call, so no call is ever an orphan; its end time is
+    the one known at that moment and is NOT updated later (Phoenix keeps the first copy). A turn with
+    no model call is sent once it is closed (a later turn exists) or quiet. The agent root is sent once.
     """
     out: list[SpanPlan] = []
     new = Progress(prog.root, prog.msgs, prog.turns, prog.spans)
-    if not new.root:
+    if fp.root and not new.root:
         out.append(fp.root)
-        new.root = True
-    flat: list[tuple[int, MsgPlan]] = [(ti, m) for ti, t in enumerate(fp.turns) for m in t.msgs]
-    for i in range(prog.msgs, len(flat)):
-        _, mp = flat[i]
-        m = mp.msg
-        age = now_ns - m.last_ts
-        settled = m.finished or age >= settle_ns
-        has_later = i + 1 < len(flat)
-        tools_done = all(sp.attrs.get("tool.has_result") is True for sp in mp.spans[1:])
-        if settled and (tools_done or has_later or age >= wait_tool_ns):
-            out.extend(mp.spans)
-            new.msgs = i + 1
-        else:
+    new.root = True
+    flat_before = 0  # model calls before the current turn
+    stop = False
+    for ti, tp in enumerate(fp.turns):
+        if stop:
             break
-    for ti in range(prog.turns, len(fp.turns)):
-        tp = fp.turns[ti]
-        sent_all = all(flat_idx < new.msgs for flat_idx, (tti, _) in enumerate(flat) if tti == ti)
-        closed = ti + 1 < len(fp.turns) or now_ns - tp.turn.end >= settle_ns
-        if sent_all and closed:
-            out.append(tp.span)
-            new.turns = ti + 1
-        else:
-            break
+        if not tp.msgs:
+            if ti >= new.turns and (ti + 1 < len(fp.turns) or now_ns - tp.turn.end >= settle_ns):
+                out.append(tp.span)
+                new.turns = ti + 1
+            elif ti >= new.turns:
+                stop = True
+            continue
+        for k, mp in enumerate(tp.msgs):
+            idx = flat_before + k
+            if idx < new.msgs:
+                continue
+            m = mp.msg
+            age = now_ns - m.last_ts
+            later_exists = ti + 1 < len(fp.turns) or k + 1 < len(tp.msgs)
+            tools_done = all(sp.attrs.get("tool.has_result") is True for sp in mp.spans[1:])
+            if (m.finished or age >= settle_ns) and (tools_done or later_exists or age >= wait_tool_ns):
+                if ti >= new.turns:
+                    out.append(tp.span)
+                    new.turns = ti + 1
+                out.extend(mp.spans)
+                new.msgs = idx + 1
+            else:
+                stop = True
+                break
+        flat_before += len(tp.msgs)
     new.spans += len(out)
     return out, new
 
@@ -620,7 +637,7 @@ def build_parts(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> F
                 for tu in m.tools:
                     if tu.name == "Agent":
                         task_map[tu.id] = t.task_id
-        return plan_session(p, {}, f"session {job.session_id[:8]}", "CHAIN")
+        return plan_session(p, {}, "", "CHAIN", True)
     ptu = as_str(job.meta.get("toolUseId"))
     inherited = task_map.get(ptu, "")
     assign_tasks(p, inherited, "inherited")
@@ -633,7 +650,7 @@ def build_parts(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> F
         ra["task.id"] = inherited
     if job.workflow:
         ra["workflow"] = job.workflow
-    return plan_session(p, ra, f"subagent {atype} {job.path.stem.replace('agent-', '')[:8]}", "AGENT")
+    return plan_session(p, ra, f"subagent {atype} {job.path.stem.replace('agent-', '')[:8]}", "AGENT", False)
 
 
 def build_plan(job: Job, cfg: Cfg, stats: Stats, task_map: dict[str, str]) -> list[SpanPlan]:
@@ -646,8 +663,8 @@ def span_id_of(rel: str, key: str) -> int:
     return n or 1
 
 
-def trace_id_of(rel: str) -> int:
-    return int.from_bytes(hashlib.sha256(f"trace|{rel}".encode()).digest()[:16], "big") or 1
+def trace_id_of(rel: str, key: str = "root") -> int:
+    return int.from_bytes(hashlib.sha256(f"trace|{rel}|{key}".encode()).digest()[:16], "big") or 1
 
 
 def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000) -> int:
@@ -661,16 +678,16 @@ def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000
     from opentelemetry.trace import NonRecordingSpan, SpanContext, Status, StatusCode, TraceFlags
 
     sent = [0]
-    tid = trace_id_of(rel)
 
     class Fixed(IdGenerator):
         nxt = 1
+        tid = 1
 
         def generate_span_id(self) -> int:
             return Fixed.nxt
 
         def generate_trace_id(self) -> int:
-            return tid
+            return Fixed.tid
 
     class Retrying(OTLPSpanExporter):
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
@@ -687,6 +704,8 @@ def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 2000
     tracer = provider.get_tracer("backfill_phoenix")
     for i, sp in enumerate(plans):
         ctx = None
+        tid = trace_id_of(rel, sp.trace_key)
+        Fixed.tid = tid
         if sp.parent_key is not None:
             parent = NonRecordingSpan(SpanContext(tid, span_id_of(rel, sp.parent_key), False, TraceFlags(TraceFlags.SAMPLED)))
             ctx = trace.set_span_in_context(parent)
