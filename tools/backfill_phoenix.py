@@ -925,7 +925,7 @@ SEND_PAUSE = 0.15  # seconds after each successful POST
 BACKOFF = (5, 15, 45)  # seconds after a failed POST (on top of the exporter's own retries)
 
 
-def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000) -> int:
+def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000, project: str = PROJECT) -> int:
     """Send spans (one trace per file, deterministic ids). Returns spans the exporter reported as sent."""
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -957,7 +957,7 @@ def send(rel: str, plans: list[SpanPlan], endpoint: str, flush_every: int = 1000
                 time.sleep(wait)
             return SpanExportResult.FAILURE
 
-    provider = TracerProvider(resource=Resource.create({"openinference.project.name": PROJECT, "service.name": PROJECT}),
+    provider = TracerProvider(resource=Resource.create({"openinference.project.name": project, "service.name": project}),
                               span_limits=SpanLimits(max_span_attributes=100_000), id_generator=Fixed())
     provider.add_span_processor(BatchSpanProcessor(Retrying(endpoint=endpoint), max_queue_size=8192, max_export_batch_size=SEND_BATCH))
     tracer = provider.get_tracer("backfill_phoenix")
@@ -1017,7 +1017,7 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         chosen, new = select(fp, prog, now_ns, int(a.settle_seconds * 1e9))
         sent = 0
         if not a.dry_run:
-            sent = send(job.rel, chosen, a.endpoint) if chosen else 0
+            sent = send(job.rel, chosen, a.endpoint, project=a.project) if chosen else 0
             if sent == len(chosen):
                 complete = new.msgs == sum(len(t.msgs) for t in fp.turns) and new.turns == len(fp.turns)
                 files[job.rel] = {"complete": complete, "size": size, "sha": fingerprint(job.path), "root": new.root,
@@ -1085,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "(or pass --sync-backup --live-root <live>). --root may be the live folder (read only).")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    ap.add_argument("--project", default=PROJECT, help="Phoenix project name (use a scratch name for tests)")
     ap.add_argument("--state", type=Path, default=DEFAULT_STATE)
     ap.add_argument("--session", action="append", default=[], help="session id prefix (repeatable)")
     ap.add_argument("--limit", type=int, default=0)
