@@ -9,15 +9,17 @@ Status (2026-11-14): tools built and tested; baseline tasks logged; pre-registra
 - `counting-rules.md`, `log-schema.md`: what we count and how. The operator reads these before any count.
 - `papers/`: reader summaries of 14 papers.
 - `templates/`: state file, lesson, brief addendum.
-- `log/tasks.jsonl`: one record per task. `log/arms.jsonl`: coin flips (one void record).
+- `log/tasks.jsonl`: one record per task. `log/arms.jsonl`: coin flips (one flip, voided) plus, once `assign-day --init-seed --commit` runs, a `day_seed` header and one `day_arm` record per day.
 - `reports/`: first run, search test, Phoenix trace test, backfill, 30-day corrections baseline.
-- `tools/`: `harness_log.py` (sessions, compactions, tasks, cost, by-day, flip, context, recall), `label_messages.py`, `label_agreement.py`, `backfill_phoenix.py`, `ui_shot.cjs`.
+- `tools/`: `harness_log.py` (sessions, compactions, tasks, cost, by-day, flip, assign-day, reasoning-check, context, recall), `sample_size.py`, `label_messages.py`, `label_agreement.py`, `backfill_phoenix.py`, `journal.sh`, `ui_shot.cjs`.
 
 ## Tools (`tools/harness_log.py`, Python 3.12, standard library)
 Run: `python3 tools/harness_log.py <command>`. Tests: `uv run --with pytest python -m pytest -q`.
-- `sessions`, `compactions --self-test`, `tasks`: counts from transcripts.
-- `cost --all`: tokens and dollars per role. Dollars are API list price from the official pricing page (read 2026-11-13), a lower bound, NOT the operator's bill.
-- `by-day --days N`: messages, agent calls, compactions and tokens per day, main versus subagents.
-- `flip --task ID --risk LOW|MEDIUM`: one coin flip per task, recorded before the task starts. HIGH is refused.
+- `sessions`, `compactions --self-test`, `tasks`: counts from transcripts. All token and compaction commands read main files plus every subagent file, including `subagents/workflows/wf_*/agent-*.jsonl`, and print the number of files read.
+- `cost --all`: tokens and dollars per role. Dollars are API list price (claude-api skill, read 2026-11-14), a lower bound, NOT the operator's bill. Cache writes are priced per 5m and 1h bucket; messages with no split are priced as 5m and counted as `unsplit_cache_write_messages`.
+- `by-day --days N`: messages, agent calls, compactions and tokens per day, main versus subagents. `compactions --days N` reports the same events over the same window (default for `compactions` is all time).
+- `flip --task ID --risk LOW|MEDIUM`: one coin flip per task, recorded before the task starts. HIGH is refused. A task id named in earlier transcript records is refused unless `--allow-earlier "<reason>"`.
+- `assign-day [--date D] [--commit] [--init-seed]`: the coordinator-side arm for one day from a seeded rule. Dry run by default; `--commit` appends once per day.
+- `reasoning-check [--days N] [--agent-type T]`: per brief Kind and per day, how many subagent runs wrote a numbered plan before their first tool call, and the median output tokens before it. Counts only.
 
 Rules: no raw transcripts, tokens, URLs, tenant or person data in this repo. Counts stay private until the operator decides to publish.

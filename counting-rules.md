@@ -7,14 +7,14 @@ Rule zero: write the rule, then count. A rule changed after counting starts is l
 - **Fix round.** One extra commit batch on a PR after review or a gate failure.
 - **Hallucination event.** A fact used in a brief or plan that failed re-verification against the code or board. Record the cause. Often overlaps with wasted dispatch (a). Count both fields.
 - **Repeated correction.** The operator corrects something that an earlier operator correction already covered, in the same or another session. The pair is recorded with both dates.
-- **Compaction.** One `compact_boundary` system line plus its following `isCompactSummary` user line equals ONE event (they alternate strictly; count boundaries, join the next summary). A context summary event in a session transcript. The script author must first prove the detector on a transcript with a known compaction (positive control), and on one without (negative control).
+- **Compaction.** One `compact_boundary` system line plus its following `isCompactSummary` user line equals ONE event (they alternate strictly; count boundaries, join the next summary). Subagent files count too; `compactions` and `by-day` use one shared event list. A context summary event in a session transcript. The script author must first prove the detector on a transcript with a known compaction (positive control), and on one without (negative control).
 - **Defect after merge.** A later board line or PR that names this task's PR as the cause.
 
 ## Who counts
 Script fields are read from transcripts (`~/.claude/projects/.../*.jsonl`), git and PR history, and board notes. MANUAL fields are filled by the coordinator with an evidence line (file, commit, or message date). The operator samples at least 10 percent of manual counts, and 100 percent of the first 10 tasks.
 
-## Arms (for later; nothing randomized yet)
-Optional steps only: state file, failure notes, short-reply rule. LOW and MEDIUM tasks only, by coin flip per task, recorded before the task starts. Never randomized: gates, Opus review of HIGH work, no deploy without consent, plan check before dispatch.
+## Arms (no counted flip yet)
+Optional steps only: state file, failure notes, short-reply rule. LOW and MEDIUM tasks only, by coin flip recorded before the task starts: per task for builder-side steps, per day for coordinator-side steps (`assign-day`). Never randomized: gates, Opus review of HIGH work, no deploy without consent, plan check before dispatch.
 
 ## Stop rule
 Stop an optional step if harm shows in the first 10 tasks of that arm: more wasted dispatches, or any defect after merge traced to the step.

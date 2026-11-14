@@ -15,18 +15,18 @@ Narrow claim on purpose. We do not test "reflection works" in general.
 - None of the papers measures Claude Code compaction or long software work.
 
 ## Four layers
-1. **Event log (the instrument).** One record per task, filled by a script from transcripts, PR history and board notes. Fields: task id, risk class, treatment arm, model ids, dispatches, wasted dispatch (y/n), builder cycles, gate failures, review findings by severity, compactions during the task, operator corrections, session start `/context` size.
+1. **Event log (the instrument).** One record per task, filled by a script from transcripts, PR history and board notes. Fields: see `log-schema.md` (planned fields) and its "Real fields" section (what `log/tasks.jsonl` holds today).
 2. **State file per task** (`tracker/state/<task>.md`, deleted when the task closes; the log keeps the counts). Schema: task, board line, plan file, branch/PR; facts CHECKED (each with the command, sha and date); decisions; open questions; failure notes (max 3: what we did, what the signal said, why wrong, what to do next; must name a file, rule or command).
 3. **Lessons with evidence.** Memory files get: `pinned`, `confirmed` (count), `last_confirmed`, `scope: coordinator|builder|both`, evidence link. Never auto-deleted. A lesson contradicted by code or board is flagged for review.
-4. **Reports.** One command prints metrics per week and per arm.
+4. **Reports.** `by-day`, `cost` and `compactions` print per-day counts today. A per-week and per-arm report is not built.
 
 ## Design
 - Baseline first: count past work from transcripts (`~/.claude/projects/.../*.jsonl`), PRs and board notes. Write the counting rules BEFORE counting; the operator checks a sample.
-- Per-task coin flip for the optional steps (state file, failure notes, short-reply rule). LOW and MEDIUM tasks only. HIGH tasks always get the full process.
+- Coin flip for the optional steps (state file, failure notes, short-reply rule): builder-side steps per task, coordinator-side steps per day (`assign-day`). LOW and MEDIUM tasks only. HIGH tasks always get the full process.
 - Never randomized: gates, Opus review for HIGH, no deploy without consent, plan check before dispatch.
 - Pre-registration file (dated) fixes: metrics, counting rules, stop rule (stop an arm that shows harm in the first 10 tasks), analysis plan. Commit it before the first treated task.
 - Log the model version per task; flag any model change.
-- About 20 tasks per arm for a large effect; expect several weeks. State the limits.
+- 20 tasks per arm is a pilot: it confirms an effect only at a baseline of 40% or more (`tools/sample_size.py`; see `counting-rules.md` change log, 2026-11-14). Expect several weeks. State the limits.
 
 ## Memory types (operator, 2026-11-13: "a very relevant distinction we need to fix in our project")
 Source: a lecture slide, "Different Types of Memory", sorted by content only (episodic = experience, semantic = knowledge, procedural = skills). The slide says nothing about when to write, expire or check a memory; our design covers that.

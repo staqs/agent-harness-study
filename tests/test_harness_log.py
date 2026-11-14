@@ -208,3 +208,157 @@ def test_recall_ignores_its_own_invocation(tmp_path: Path) -> None:
     f = tmp_path / "s.jsonl"
     f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     assert h.recall(f, "secretword") == []
+
+
+def _bucket_line(mid: str, ts: str, cc: int, split: tuple[int, int] | None) -> str:
+    import json
+    usage: dict[str, object] = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                                "cache_creation_input_tokens": cc}
+    if split is not None:
+        usage["cache_creation"] = {"ephemeral_5m_input_tokens": split[0], "ephemeral_1h_input_tokens": split[1]}
+    return json.dumps({"type": "assistant", "uuid": "u" + mid, "timestamp": ts,
+                       "message": {"id": mid, "model": "claude-opus-5", "content": [], "usage": usage}})
+
+
+def test_cache_writes_priced_per_bucket_and_unsplit_counted(tmp_path: Path) -> None:
+    # opus-5: input 5.0 -> 5m write 6.25, 1h write 10.0 per million
+    rows = [
+        _bucket_line("b1", "2026-11-13T10:00:00Z", 2_000_000, (1_000_000, 1_000_000)),   # split: 6.25 + 10.0
+        _bucket_line("b1", "2026-11-13T10:00:01Z", 2_000_000, (1_000_000, 1_000_000)),   # stream repeat, counted once
+        _bucket_line("b2", "2026-11-13T10:01:00Z", 1_000_000, None),                     # unsplit: 6.25 as 5m
+    ]
+    (tmp_path / "s.jsonl").write_text("\n".join(rows) + "\n")
+    tok, ex = h.cost_session_ex(tmp_path / "s.jsonl")
+    assert tok["main"]["claude-opus-5"]["cache_creation_input_tokens"] == 3_000_000
+    assert ex["main"]["claude-opus-5"] == {"cache_write_1h_tokens": 1_000_000, "unsplit_messages": 1}
+    d = h.dollars(tok, ex)
+    assert d["usd_by_role"] == {"ALL": 22.5, "main": 22.5}   # 6.25 + 10.0 + 6.25
+    assert d["unsplit_cache_write_messages"] == 1
+    assert h.cost_session(tmp_path / "s.jsonl") == tok
+
+
+def test_workflow_subagent_files_are_read_and_counted(tmp_path: Path) -> None:
+    _make_session(tmp_path)
+    wf = tmp_path / "s1" / "subagents" / "workflows" / "wf_abc"
+    wf.mkdir(parents=True)
+    (wf / "agent-w1.jsonl").write_text(_line("w1", "claude-sonnet-5", "2026-11-13T13:00:00Z", (1, 2, 3, 4)) + "\n")
+    (wf / "journal.jsonl").write_text(_line("j1", "claude-sonnet-5", "2026-11-13T13:00:00Z", (999, 999, 999, 999)) + "\n")
+    c = h.cost_session(tmp_path / "s1.jsonl")
+    assert c["sub_sonnet"]["claude-sonnet-5"]["output_tokens"] == 202           # 200 + workflow 2; journal ignored
+    s = h.scan_session(tmp_path / "s1.jsonl")
+    assert (s.subagent_files, s.workflow_files) == (3, 1)
+    assert h.files_read(tmp_path) == {"main": 1, "subagent": 3, "of_which_workflow": 1}
+    d = h.by_day(tmp_path, 7, today="2026-11-13")
+    assert d["2026-11-13"]["subagents"]["messages"] == 3
+
+
+def test_compactions_and_by_day_report_the_same_total(tmp_path: Path) -> None:
+    import json
+    _make_session(tmp_path)   # main: one event on 2026-11-13
+    b = json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-11-13T12:10:00Z"})
+    s = json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-11-13T12:10:01Z"})
+    old = json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-10-01T09:00:00Z"})   # outside window
+    (tmp_path / "s1" / "subagents" / "agent-a.jsonl").write_text(
+        (tmp_path / "s1" / "subagents" / "agent-a.jsonl").read_text() + b + "\n" + s + "\n" + old + "\n")
+    day = h.by_day(tmp_path, 7, today="2026-11-13")
+    by_day_total = sum(side["compactions"] for d in day.values() for side in d.values())
+    t = h.compaction_totals(tmp_path, 7, today="2026-11-13")
+    assert t["deduplicated_events"] == by_day_total == 2          # main 1 + subagent 1 (the old one is outside the window)
+    assert t["by_side"] == {"main": 1, "subagents": 1}
+    assert h.compaction_totals(tmp_path, None)["deduplicated_events"] == 3   # all time includes the old event
+
+
+def test_price_rows_match_the_skill_pricing() -> None:
+    # claude-api skill: Sonnet 5.5 is "$2 / $10 per MTok, cache reads $0.20"; Opus 4.8 is $5 / $25 (cache read 0.1x, write 1.25x)
+    assert h.price_of("claude-sonnet-5-5") == (2.0, 10.0, 0.20, 2.5)
+    assert h.price_of("claude-opus-4-8") == (5.0, 25.0, 0.50, 6.25)
+    assert h.price_of("claude-sonnet-5-5[1m]") == h.price_of("claude-sonnet-5-5")
+
+
+def _reason_run(tmp_path: Path, name: str, brief: str, first_text: str | None, tool_after: bool = True) -> None:
+    import json
+    rows: list[dict[str, object]] = [{"type": "user", "timestamp": "2026-11-13T09:00:00Z", "message": {"content": brief}}]
+    if first_text is not None:
+        rows.append({"type": "assistant", "timestamp": "2026-11-13T09:00:01Z", "message": {
+            "id": "m1", "model": "claude-sonnet-5", "usage": {"output_tokens": 40}, "content": [{"type": "text", "text": first_text}]}})
+    if tool_after:
+        rows.append({"type": "assistant", "timestamp": "2026-11-13T09:00:02Z", "message": {
+            "id": "m2", "model": "claude-sonnet-5", "usage": {"output_tokens": 10},
+            "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}})
+    d = tmp_path / "s" / "subagents"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"agent-{name}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (tmp_path / "s.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "x"}}) + "\n")
+
+
+def test_reasoning_check_counts_plans_by_kind_and_day(tmp_path: Path) -> None:
+    _reason_run(tmp_path, "a", "Kind: build-medium\nDo X", "Task.\n1. read\n2. edit\n3. test")
+    _reason_run(tmp_path, "b", "no kind line here", "I will just do it.")
+    _reason_run(tmp_path, "c", "Kind: build-medium", None)                       # tool call first, no text
+    _reason_run(tmp_path, "d", "Kind: search", "x", tool_after=False)             # no tool call at all
+    out = h.reasoning_check(tmp_path, 7, today="2026-11-13")
+    allr = out["all"]
+    assert isinstance(allr, dict) and allr["runs"] == 4 and allr["with_tool_call"] == 3
+    assert allr["numbered_plan_before_first_tool"] == 1 and allr["text_before_first_tool"] == 2
+    bk = out["by_kind"]
+    assert isinstance(bk, dict)
+    assert set(bk) == {"build-medium", "unknown", "search"}
+    assert bk["build-medium"]["runs"] == 2 and bk["build-medium"]["numbered_plan_before_first_tool"] == 1
+    assert bk["build-medium"]["median_output_tokens_before_first_tool"] == 30.0   # runs a: 40+10=50, c: 10; median of 50 and 10
+    bd = out["by_day"]
+    assert isinstance(bd, dict) and list(bd) == ["2026-11-13"]                                  
+    assert "Task." not in str(out)                                                  # counts only, never text
+
+
+def test_assign_day_is_seeded_dry_by_default_and_commits_once(tmp_path: Path) -> None:
+    import json
+    import pytest
+    arms = tmp_path / "arms.jsonl"
+    arms.write_text(json.dumps({"task_id": "task", "arm": "optional_steps_on"}) + "\n")   # pre-existing history
+    before = arms.read_text()
+    with pytest.raises(SystemExit):                                  # no seed: a dry run never creates one
+        h.assign_day(arms, "2026-11-14", "t", commit=False)
+    assert arms.read_text() == before
+    first = h.assign_day(arms, "2026-11-14", "t1", commit=True, init_seed=True)
+    assert first["committed"] is True and first["arm"] in h.ARM_NAMES
+    lines = arms.read_text().splitlines()
+    assert len(lines) == 3 and lines[0] == before.strip()           # history kept; seed + one day record appended
+    dry = h.assign_day(arms, "2026-11-15", "t2", commit=False)      # dry run: same file
+    assert dry["committed"] is False and len(arms.read_text().splitlines()) == 3
+    assert dry["arm"] == h.assign_day(arms, "2026-11-15", "t3", commit=False)["arm"]   # same date, same arm
+    again = h.assign_day(arms, "2026-11-14", "t4", commit=True)     # second --commit for the same day
+    assert again["already_assigned"] is True and again["arm"] == first["arm"]
+    assert len(arms.read_text().splitlines()) == 3
+    seed = json.loads(lines[1])["seed"]
+    assert [h.day_arm(seed, f"2026-12-{d:02d}") for d in range(1, 31)].count("optional_steps_on") not in (0, 30)   # rule uses both arms
+
+
+def test_flip_refuses_a_task_named_earlier_unless_allowed(tmp_path: Path) -> None:
+    import json
+    import random
+    import pytest
+    root = tmp_path / "proj"
+    root.mkdir()
+    rows = [
+        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "please start task and also task"}},
+        {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [
+            {"type": "text", "text": "claiming task now"},
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "harness_log.py flip --task task"}}]}},
+        {"type": "user", "timestamp": "2026-11-14T08:01:30Z", "message": {"content": "run harness_log.py flip --task task now"}},
+        {"type": "user", "timestamp": "2026-11-14T23:00:00Z", "message": {"content": "later mention of task"}},
+    ]
+    (root / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    arms = tmp_path / "arms.jsonl"
+    now = "2026-11-14T12:00:00Z"
+    with pytest.raises(SystemExit, match="named in 1 transcript"):
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # exact id; task is a different id
+    assert not arms.exists()
+    with pytest.raises(SystemExit):
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # assistant text counts too
+    rec = h.flip("task", "LOW", arms, random.Random(1), now, root=root, allow_earlier="operator approved baseline")
+    assert rec["allow_earlier_reason"] == "operator approved baseline" and rec["earlier_mentions"] == 1
+    assert len(arms.read_text().splitlines()) == 1
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # own flip command is not "earlier"
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # typed flip request: skipped too
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # mentioned only AFTER the flip time
+    assert "earlier_mentions" not in json.loads(arms.read_text().splitlines()[-1])
