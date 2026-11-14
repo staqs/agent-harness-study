@@ -372,7 +372,7 @@ def _tool_row(ts: str, mid: str, name: str, inp: dict[str, object], tid: str = "
 def _flip_root(tmp_path: Path, rows: list[dict[str, object]]) -> Path:
     import json
     root = tmp_path / "proj"
-    root.mkdir()
+    root.mkdir(parents=True)
     (root / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     return root
 
