@@ -374,6 +374,94 @@ def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str) ->
     return rec
 
 
+def context_breakdown(path: Path) -> dict[str, object]:
+    """What fills one session file: characters by kind, plus the biggest tool results by tool name.
+
+    Characters, NOT tokens (an image is base64 text but costs far fewer tokens than its characters).
+    Assistant blocks are counted once per (message.id, block). Tool results once per tool_use_id.
+    Counts only; never returns text.
+    """
+    kinds: dict[str, list[int]] = {}
+    seen: set[str] = set()
+    tool_names: dict[str, str] = {}
+    per_tool: dict[str, list[int]] = {}
+
+    def add(kind: str, n: int) -> None:
+        slot = kinds.setdefault(kind, [0, 0])
+        slot[0] += n
+        slot[1] += 1
+
+    for r in read_lines(path):
+        t = as_str(r.get("type"))
+        m = as_dict(r.get("message"))
+        content = m.get("content")
+        if t == "attachment":
+            att = as_dict(r.get("attachment"))
+            blob = json.dumps(att)
+            ev = as_str(att.get("hookEvent"))
+            add(f"attachment:{as_str(att.get('type')) or 'unknown'}" + (f":{ev}" if ev else ""), len(blob))
+        elif t == "assistant":
+            for b in as_list(content):
+                bd = as_dict(b)
+                bt = as_str(bd.get("type"))
+                key = f"{as_str(m.get('id'))}|{bt}|{as_str(bd.get('id')) or as_str(bd.get('signature'))[:8]}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                if bt == "text":
+                    add("assistant_text", len(as_str(bd.get("text"))))
+                elif bt == "thinking":
+                    add("assistant_thinking", len(as_str(bd.get("thinking"))))
+                elif bt == "tool_use":
+                    tool_names[as_str(bd.get("id"))] = as_str(bd.get("name"))
+                    add("assistant_tool_calls", len(json.dumps(bd.get("input"))))
+        elif t == "user":
+            if isinstance(content, str):
+                add("user_text", len(content))
+                continue
+            for b in as_list(content):
+                bd = as_dict(b)
+                bt = as_str(bd.get("type"))
+                if bt == "text":
+                    txt = as_str(bd.get("text"))
+                    add("user_text_system_reminder" if "<system-reminder>" in txt else "user_text", len(txt))
+                elif bt == "image":
+                    add("user_image_base64", len(as_str(as_dict(bd.get("source")).get("data"))))
+                elif bt == "tool_result":
+                    tid = as_str(bd.get("tool_use_id"))
+                    if f"tr|{tid}" in seen:
+                        continue
+                    seen.add(f"tr|{tid}")
+                    chars = 0
+                    img = 0
+                    rc = bd.get("content")
+                    if isinstance(rc, list):
+                        for x in rc:
+                            xd = as_dict(x)
+                            if as_str(xd.get("type")) == "image":
+                                img += len(as_str(as_dict(xd.get("source")).get("data")))
+                            else:
+                                chars += len(as_str(xd.get("text")))
+                    else:
+                        chars = len(as_str(rc))
+                    add("tool_result_text", chars)
+                    if img:
+                        add("tool_result_image_base64", img)
+                    pt = per_tool.setdefault(tool_names.get(tid, "unknown"), [0, 0, 0])
+                    pt[0] += chars + img
+                    pt[1] += 1
+                    pt[2] = max(pt[2], chars + img)
+    total = sum(v[0] for v in kinds.values())
+    top = sorted(per_tool.items(), key=lambda kv: kv[1][0], reverse=True)[:10]
+    return {
+        "total_chars": total,
+        "by_kind": {k: {"chars": v[0], "blocks": v[1], "share": round(v[0] / total, 4) if total else 0.0}
+                    for k, v in sorted(kinds.items(), key=lambda kv: kv[1][0], reverse=True)},
+        "top_tools_by_result_chars": [{"tool": k, "chars": v[0], "calls": v[1], "largest_single": v[2]} for k, v in top],
+        "note": "characters, not tokens; images are base64 and overstate token cost",
+    }
+
+
 def emit(data: dict[str, object], out: str | None) -> None:
     text = json.dumps(data, indent=2, sort_keys=True)
     print(text)
@@ -391,7 +479,8 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness_log")
-    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip"])
+    ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context"])
+    ap.add_argument("--session", help="context: session id prefix")
     ap.add_argument("--task")
     ap.add_argument("--risk")
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
@@ -432,6 +521,13 @@ def main(argv: list[str]) -> int:
         emit({"window_days": None if a.all else a.days, "per_session": per_session,
               "total_tokens": total, "total_cache_read_share": cache_read_shares(total),
               "total_dollars": dollars(total)}, a.out)
+    elif a.command == "context":
+        if not a.session:
+            raise SystemExit("context needs --session <id prefix>")
+        hits = [p for p in session_files(a.root) if p.stem.startswith(a.session)]
+        if len(hits) != 1:
+            raise SystemExit(f"--session must match exactly one file, matched {len(hits)}")
+        emit({"session": hits[0].stem, **context_breakdown(hits[0])}, a.out)
     elif a.command == "flip":
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")

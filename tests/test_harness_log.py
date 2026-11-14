@@ -145,3 +145,41 @@ def test_flip_records_once_and_refuses_high(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         h.flip("task", "HIGH", arms, random.Random(2), "x")
     assert len(arms.read_text().splitlines()) == 1
+
+
+def test_context_breakdown_counts_kinds_once(tmp_path: Path) -> None:
+    import json
+    rows = [
+        {"type": "user", "message": {"content": "hello"}},
+        {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "abcd"},
+                                                                  {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"c": "ls"}}]}},
+        {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "abcd"}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                  "content": [{"type": "text", "text": "x" * 100},
+                                                              {"type": "image", "source": {"data": "y" * 50}}]}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x" * 100}]}},
+    ]
+    f = tmp_path / "s.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = h.context_breakdown(f)
+    by = out["by_kind"]
+    assert isinstance(by, dict)
+    assert by["assistant_text"]["chars"] == 4          # repeated stream line counted once
+    assert by["tool_result_text"]["chars"] == 100      # duplicate tool_result counted once
+    assert by["tool_result_image_base64"]["chars"] == 50
+    assert by["user_text"]["chars"] == 5
+    top = out["top_tools_by_result_chars"]
+    assert isinstance(top, list) and top[0] == {"tool": "Bash", "chars": 150, "calls": 1, "largest_single": 150}
+
+
+def test_context_attachments_are_split_by_type_not_by_the_word_hook(tmp_path: Path) -> None:
+    import json
+    rows = [
+        {"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "UserPromptSubmit", "stdout": "a" * 40}},
+        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "systemPrompt": "mentions a hook here " * 20}},
+    ]
+    f = tmp_path / "a.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    by = h.context_breakdown(f)["by_kind"]
+    assert isinstance(by, dict)
+    assert set(by) == {"attachment:hook_success:UserPromptSubmit", "attachment:prompt_snapshot"}
