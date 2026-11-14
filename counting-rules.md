@@ -21,3 +21,6 @@ Stop an optional step if harm shows in the first 10 tasks of that arm: more wast
 
 ## Baseline
 Counted from files for tasks closed before the start date. Task starts on or after the start date are logged live. task (build, review, merge) and task (plan) on 2026-11-13 are the first two records; they are logged from this session's transcript, not memory.
+
+## Change log (rule zero)
+- 2026-11-14, operator "all as recommended": (1) the task flip is void, baseline only; (2) manual fields are scored blind by a fresh Opus agent on 100% of tasks, operator samples 10% (replaces "operator samples 10% and 100% of the first 10 tasks"); (3) builder-side steps flip per task, coordinator-side steps per day (INTERPRETATION, see pre-registration.md); (4) stop rule threshold: 2 or more extra wasted dispatches after 10 tasks per arm, or any traced defect; (5) task counts as a wasted dispatch under (a). Earlier coordinator-scored records are re-scored blind before they count. Hallucination event now covers facts in plans, briefs AND review inputs the coordinator passed on (widened because record 2 already counted a Codex finding).
