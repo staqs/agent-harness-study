@@ -59,6 +59,7 @@ DEFAULT_STATE = Path.home() / "Documents/agent-logs/backfill-state.json"
 PROJECT = "claude-backfill"
 # Same regex as TASK_RE in tools/harness_log.py (copied, not imported; the plan asks for this form).
 TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
+MAX_CALL_GAP_NS = 600 * 10**9
 MAX_MSGS = 40  # cap on flattened input messages and tool calls per span (OTel attribute limits)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -553,7 +554,9 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             nxt = m.last_pos + 1
             # a model call ends at the next record, except when that record is the next typed prompt
             # (the gap before it is the operator's idle time, not model time)
-            m.end = m.last_ts if nxt >= len(stamps) or nxt in turn_starts else stamps[nxt]
+            # and a gap over MAX_CALL_GAP_NS is idle time (a resumed session), not model time
+            idle = nxt < len(stamps) and stamps[nxt] - m.last_ts > MAX_CALL_GAP_NS
+            m.end = m.last_ts if nxt >= len(stamps) or nxt in turn_starts or idle else stamps[nxt]
             m.end = max(m.end, m.start)
             m.finished = nxt < len(stamps)
         ends = [m.end for m in t.msgs]

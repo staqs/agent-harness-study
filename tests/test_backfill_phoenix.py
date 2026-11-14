@@ -355,3 +355,18 @@ def test_attachment_classes_midturn_and_email(tmp_path: Path) -> None:
     assert "[typed (while the model worked)] operator mid-turn" in in2 and "[agent_result] agent finished" in in2
     assert st.attach["queued_command|conversation"] == 2 and st.attach["session_context|system_injected"] == 1
     assert st.attach["file|tool_hook"] == 1
+
+
+def test_long_gap_after_a_call_is_idle_not_model_time(tmp_path: Path) -> None:
+    import json
+    rows = [
+        {"type": "user", "timestamp": "2026-11-01T10:00:00.000Z", "uuid": "u0", "message": {"role": "user", "content": "go"}},
+        {"type": "assistant", "timestamp": "2026-11-01T10:00:05.000Z", "message": {"id": "m1", "model": "m", "usage": {}, "content": [{"type": "text", "text": "a"}]}},
+        {"type": "system", "timestamp": "2026-11-03T10:00:00.000Z"},  # session resumed two days later
+        {"type": "assistant", "timestamp": "2026-11-03T10:00:09.000Z", "message": {"id": "m2", "model": "m", "usage": {}, "content": [{"type": "text", "text": "b"}]}},
+    ]
+    f = tmp_path / "gap.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    plans = b.build_plan(b.Job(f, "gap.jsonl", "gap", False), CFG, b.Stats(), {})
+    m1 = [p for p in plans if p.name == "llm_request"][0]
+    assert m1.end == b.to_ns("2026-11-01T10:00:05.000Z")  # not 2026-11-03
