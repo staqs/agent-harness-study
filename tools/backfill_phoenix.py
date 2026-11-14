@@ -45,7 +45,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
@@ -161,6 +161,7 @@ class Cfg:
     image_dir: Path = IMAGE_DIR
     write_images: bool = False  # off in --dry-run: decoding is counted, nothing is written
     inline_kb: int = 300
+    final: bool = False  # the file is finished (reconcile, or quiet for 10 min): a trailing request with no reply is a lost call
 
 
 @dataclass
@@ -300,6 +301,7 @@ class Exact:
     query_source: str
     head: Txt
     tail: list[TailMsg]
+    shape_hash: str = ""
 
 
 @dataclass
@@ -317,6 +319,7 @@ class Msg:
     end: int = 0
     last_ts: int = 0
     finished: bool = False  # a later record exists in the file
+    think_keys: set[str] = field(default_factory=set)  # thinking blocks already taken (text and signature)
     req_ref: str = ""  # requestRef of the assistant record = id of its api-request record
     exact: Exact | None = None
     no_reply: bool = False  # an api-request record whose model call has no assistant message in the file
@@ -448,6 +451,7 @@ def attachment_text(a: dict[str, object]) -> str:
 # ---------------------------------------------------------------- the exact request (api-request* records)
 
 EXACT_TYPES = ("api-request", "api-request-shape", "api-request-blob")
+REQ_LINE = re.compile(r'\{"type":\s*"api-request')
 
 
 def message_hash(role: str, content: object) -> str:
@@ -548,7 +552,7 @@ def build_exact(cfg: Cfg, stats: Stats, w: Callable[[str], str], row: dict[str, 
             tail.append(TailMsg(role, src, h, Txt(f"(message body not stored anywhere in the transcript; hash {h})", 0)))
         else:
             tail.append(TailMsg(role, src, h, clip(cfg, stats, content_text(content), w(f"{ref}-tail{i}"))))
-    return Exact(ref, as_str(row.get("querySource")), clip(cfg, stats, head_text, w(f"{ref}-head")), tail)
+    return Exact(ref, as_str(row.get("querySource")), clip(cfg, stats, head_text, w(f"{ref}-head")), tail, sh)
 
 
 def history_index(hist: list[tuple[str, str, object]]) -> dict[str, tuple[str, object]]:
@@ -583,6 +587,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
     shapes: dict[str, dict[str, object]] = {}
     blobs: dict[str, dict[str, object]] = {}
     hist: list[tuple[str, str, object]] = []  # (role, message id, content) of every user and assistant record
+    last_asst = -1  # position of the newest assistant record
 
     def w(name: str) -> str:
         return f"{safe(session_id)}/{safe(name)}"
@@ -673,6 +678,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         elif typ == "assistant":
             m = as_dict(r.get("message"))
             mid = as_str(m.get("id")) or as_str(r.get("uuid"))
+            last_asst = pos
             if "content" in m:
                 hist.append(("assistant", mid, m.get("content")))
             usage = as_dict(m.get("usage"))
@@ -711,6 +717,10 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                     msg.texts.append(clip(cfg, stats, as_str(bd.get("text")), w(f"{mid}-text{len(msg.texts)}")))
                 elif bt == "thinking":
                     s = as_str(bd.get("thinking"))
+                    tkey = hashlib.sha256(f"{s}\x00{as_str(bd.get('signature'))}".encode("utf-8", "surrogatepass")).hexdigest()
+                    if tkey in msg.think_keys:
+                        continue  # DEDUPE RULE: the same block written on two lines of one message counts once
+                    msg.think_keys.add(tkey)
                     stats.thinking_total += 1
                     stats.thinking_text += 1 if s else 0
                     stats.thinking_empty += 0 if s else 1
@@ -723,7 +733,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                 else:
                     stats.skipped[f"block:{bt or 'none'}"] += 1
     if reqs:
-        attach_exact(p, cfg, stats, w, msgs, reqs, shapes, blobs, hist)
+        attach_exact(p, cfg, stats, w, msgs, reqs, shapes, blobs, hist, last_asst)
     prev_end = 0
     for t in p.turns:
         for m in t.msgs:
@@ -745,9 +755,11 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
 
 def attach_exact(p: Parsed, cfg: Cfg, stats: Stats, w: Callable[[str], str], msgs: dict[str, Msg],
                  reqs: dict[str, tuple[dict[str, object], int, int, Turn | None]], shapes: dict[str, dict[str, object]],
-                 blobs: dict[str, dict[str, object]], hist: list[tuple[str, str, object]]) -> None:
+                 blobs: dict[str, dict[str, object]], hist: list[tuple[str, str, object]], last_asst: int) -> None:
     """Join api-request records to the model call that answered them (assistant.requestRef == api-request.id).
-    A request with no answer in the file becomes its own model-call span (no reply stored): none is dropped."""
+    A request with no answer in the file becomes its own model-call span (no reply stored): none is dropped.
+    While a file is live, a request is only called unanswered once a LATER assistant record exists (the reply
+    of a request that was just written comes after a few other records); a trailing one waits until cfg.final."""
     idx = history_index(hist)
     shape_lines: dict[str, str] = {}
     by_ref: dict[str, list[Msg]] = {}
@@ -761,6 +773,8 @@ def attach_exact(p: Parsed, cfg: Cfg, stats: Stats, w: Callable[[str], str], msg
                 m.exact = ex
             stats.exact_attached += 1
             continue
+        if not (last_asst > pos or cfg.final):
+            continue  # the reply may still be coming; it is joined (or emitted) on a later read
         turn = rturn or (p.turns[0] if p.turns else None)
         if turn is None:
             turn = Turn(ts, ts, Txt("(no typed prompt)", 0), [], key="turn:implicit")
@@ -854,6 +868,9 @@ def add_exact_input(a: dict[str, AttrVal], ex: Exact) -> None:
     a["input.exact.ref"] = ex.ref
     a["input.exact.query_source"] = ex.query_source
     a["input.exact.tail_total"] = len(ex.tail)
+    a["input.exact.shape_hash"] = ex.shape_hash
+    a["input.exact.tail_hashes"] = ",".join(x.hash for x in ex.tail)
+    a["input.exact.tail_sources"] = ",".join(x.source for x in ex.tail)
     for src in ("blob", "transcript", "unresolved"):
         a[f"input.exact.tail_{src}"] = sum(1 for x in ex.tail if x.source == src)
     a["llm.input_messages.0.message.role"] = "system"
@@ -1262,7 +1279,7 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
             continue
         prog = Progress() if a.force else progress_of(rec)
         st = Stats()
-        fp = build_parts(job, cfg, st, task_map)
+        fp = build_parts(job, replace(cfg, final=now_ns - job.path.stat().st_mtime_ns >= 600 * 10**9), st, task_map)
         flat = fp.flat()
         chosen, new = select(fp, prog, now_ns, int(a.settle_seconds * 1e9))
         sent = 0
@@ -1339,6 +1356,179 @@ def print_totals(tot: Totals) -> None:
             print(f"  {tid} sessions={len(tot.task_sessions[tid])} turns={tot.task_turns[tid]} calls={calls}")
 
 
+# ---------------------------------------------------------------- --reconcile: prove nothing was dropped
+# Counts only. Two independent readings of the same files: a raw scan of the lines (no parse_session) and the
+# attributes of the spans the tool would send. Any difference is a failure (exit 1).
+
+
+@dataclass
+class Counts:
+    think_total: int = 0
+    think_text: int = 0
+    think_empty: int = 0
+    refs: set[str] = field(default_factory=set)  # api-request ids
+    blobs: set[str] = field(default_factory=set)  # api-request-blob hashes
+    shapes: set[str] = field(default_factory=set)  # api-request-shape hashes
+    sessions: set[str] = field(default_factory=set)  # sessions with any api-request* record
+    files: int = 0  # files with any api-request* record
+    tail: Counter[str] = field(default_factory=Counter)
+    cut_without_pointer: int = 0
+
+
+def scan_raw(path: Path, c: Counts, session_id: str) -> None:
+    """Count straight from the lines. A thinking block repeated on two lines of one message counts once."""
+    seen: set[tuple[str, str]] = set()
+    any_req = False
+    for line in path.open(encoding="utf-8", errors="replace"):
+        if '"thinking"' in line:
+            try:
+                row = as_dict(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+            if row.get("type") == "assistant":
+                m = as_dict(row.get("message"))
+                for b in as_list(m.get("content")):
+                    bd = as_dict(b)
+                    if bd.get("type") != "thinking":
+                        continue
+                    key = (as_str(m.get("id")) or as_str(row.get("uuid")), json.dumps(bd, sort_keys=True))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    c.think_total += 1
+                    c.think_text += 1 if as_str(bd.get("thinking")) else 0
+                    c.think_empty += 0 if as_str(bd.get("thinking")) else 1
+        if REQ_LINE.match(line):
+            try:
+                row = as_dict(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+            t = row.get("type")
+            any_req = True
+            if t == "api-request":
+                c.refs.add(as_str(row.get("id")))
+            elif t == "api-request-blob":
+                c.blobs.add(as_str(row.get("hash")))
+            elif t == "api-request-shape":
+                c.shapes.add(as_str(row.get("shapeHash")))
+    if any_req:
+        c.files += 1
+        c.sessions.add(session_id)
+
+
+def count_emitted(c: Counts, attrs: dict[str, AttrVal], session_id: str = "") -> None:
+    """Count from one span's attributes (a planned span, or a span read back from Phoenix)."""
+    saw_exact = False
+    for k, v in attrs.items():
+        if k.startswith("llm.output_messages.0.message.contents.") and k.endswith(".message_content.type") and v == "reasoning":
+            txt = attrs.get(k.replace(".type", ".text"))
+            c.think_total += 1
+            if txt == NO_REASONING:
+                c.think_empty += 1
+            else:
+                c.think_text += 1
+        if isinstance(v, str) and "…[+" in v and "full text" not in v:
+            c.cut_without_pointer += 1
+    if attrs.get("input.source") == "exact":
+        saw_exact = True
+        c.refs.add(str(attrs.get("input.exact.ref", "")))
+        c.shapes.add(str(attrs.get("input.exact.shape_hash", "")))
+        hashes = str(attrs.get("input.exact.tail_hashes", "")).split(",") if attrs.get("input.exact.tail_hashes") else []
+        sources = str(attrs.get("input.exact.tail_sources", "")).split(",") if attrs.get("input.exact.tail_sources") else []
+        for h, src in zip(hashes, sources):
+            c.tail[src] += 1
+            if src == "blob":
+                c.blobs.add(h)
+    if saw_exact:
+        c.sessions.add(session_id or str(attrs.get("session.id", "")))
+
+
+def compare(label: str, raw: int, emit: int, diffs: list[str]) -> None:
+    ok = raw == emit
+    print(f"  {label}: transcript={raw} would_emit={emit} {'OK' if ok else 'DIFF'}")
+    if not ok:
+        diffs.append(label)
+
+
+def reconcile_report(raw: Counts, emit: Counts) -> list[str]:
+    diffs: list[str] = []
+    compare("thinking blocks total", raw.think_total, emit.think_total, diffs)
+    compare("thinking blocks with text", raw.think_text, emit.think_text, diffs)
+    compare("thinking blocks empty (signature only)", raw.think_empty, emit.think_empty, diffs)
+    compare("api-request records (distinct id)", len(raw.refs), len(emit.refs), diffs)
+    compare("api-request-shape records (distinct hash)", len(raw.shapes), len(emit.shapes), diffs)
+    compare("api-request-blob records (distinct hash)", len(raw.blobs), len(emit.blobs), diffs)
+    compare("sessions with api-request* records", len(raw.sessions), len(emit.sessions), diffs)
+    if emit.cut_without_pointer:
+        print(f"  cut text without a pointer: {emit.cut_without_pointer} DIFF")
+        diffs.append("cut text without pointer")
+    return diffs
+
+
+def rest_spans(endpoint: str, project: str) -> Iterator[dict[str, object]]:
+    from urllib.error import HTTPError
+    from urllib.parse import quote
+    from urllib.request import urlopen
+    base = endpoint.split("/v1/traces")[0]
+    cursor = ""
+    while True:
+        url = f"{base}/v1/projects/{quote(project)}/spans?limit=500" + (f"&cursor={quote(cursor)}" if cursor else "")
+        body = ""
+        for wait in (0, *BACKOFF):
+            time.sleep(wait)
+            try:
+                body = urlopen(url, timeout=60).read().decode("utf-8")
+                break
+            except HTTPError as e:
+                if e.code != 503:
+                    raise
+        d = as_dict(json.loads(body)) if body else {}
+        for sp in as_list(d.get("data")):
+            yield as_dict(sp)
+        cursor = as_str(d.get("next_cursor"))
+        if not cursor:
+            return
+
+
+def run_reconcile(a: argparse.Namespace, cfg: Cfg) -> int:
+    """Dry run over every transcript under --root (subagent files included): sends and writes nothing."""
+    jobs = find_jobs(a.root, a.session, not a.no_subagents, a.subagents_only)
+    if a.limit:
+        jobs = jobs[: a.limit]
+    raw, emit = Counts(), Counts()
+    st = Stats()
+    task_map: dict[str, str] = {}
+    sessions: set[str] = set()
+    for job in jobs:
+        sessions.add(job.session_id)
+        scan_raw(job.path, raw, job.session_id)
+        fp = build_parts(job, cfg, st, task_map)
+        for sp in fp.flat():
+            if sp.kind == "LLM":
+                count_emitted(emit, sp.attrs, job.session_id)
+            else:
+                for v in sp.attrs.values():
+                    if isinstance(v, str) and "…[+" in v and "full text" not in v:
+                        emit.cut_without_pointer += 1
+    print(f"RECONCILE files={len(jobs)} sessions={len(sessions)} (dry run, nothing sent or written)")
+    diffs = reconcile_report(raw, emit)
+    print(f"  exact requests: attached to a call={st.exact_attached} own no-reply span={st.exact_orphans}; "
+          f"tail entries by source={dict(emit.tail)}; thinking lines repeated and counted once are not in either number")
+    print(f"  files with api-request* records={raw.files}; cut fields={st.truncated}, shortened={st.shortened}")
+    if a.verify_phoenix:
+        ph = Counts()
+        n = 0
+        for sp in rest_spans(a.endpoint, a.verify_phoenix):
+            at = {k: v for k, v in as_dict(sp.get("attributes")).items() if isinstance(v, (str, int, float, bool))}
+            if as_str(at.get("session.id")) in sessions and as_str(at.get("openinference.span.kind")) == "LLM":
+                n += 1
+                count_emitted(ph, at)
+        print(f"PHOENIX project={a.verify_phoenix} model-call spans of these sessions={n}")
+        diffs += ["phoenix:" + d for d in reconcile_report(emit, ph)]
+    print("RESULT " + ("OK: every count equal" if not diffs else f"FAIL: {diffs}"))
+    return 1 if diffs else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="Keep the backup fresh without deleting: rsync -a <live>/ ~/Documents/agent-logs/claude-transcripts/ "
@@ -1364,9 +1554,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--image-inline-kb", type=int, default=300, help="images up to this size go into the span as a data URI; larger ones keep the file path")
     ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
     ap.add_argument("--live-root", type=Path, default=LIVE_ROOT)
+    ap.add_argument("--reconcile", action="store_true", help="dry run over all transcripts: count what is in them against what would be sent, counts only")
+    ap.add_argument("--verify-phoenix", default="", metavar="PROJECT", help="with --reconcile: also read this project back through REST and compare")
     a = ap.parse_args(argv)
     cfg = Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
               write_images=not a.dry_run, inline_kb=a.image_inline_kb)
+    if a.reconcile:
+        return run_reconcile(a, Cfg(max_chars=a.max_chars, text_dir=a.text_dir, mask=not a.no_mask, image_dir=a.image_dir,
+                                    write_images=False, inline_kb=a.image_inline_kb, final=True))
     files, task_map = load_state(a.state)
     logging.getLogger("opentelemetry").addHandler(Count503())
     while True:

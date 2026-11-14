@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import backfill_phoenix as b  # noqa: E402
 
@@ -169,3 +171,101 @@ def test_exact_request_dry_run_writes_nothing(tmp_path: Path) -> None:
     plans = b.build_plan(write(tmp_path, exact_rows()), cfg, st, {})
     assert "full text not saved" in str(llms(plans)[0].attrs["llm.input_messages.0.message.content"])
     assert not (tmp_path / "text").exists()
+
+
+def test_a_repeated_thinking_line_counts_once(tmp_path: Path) -> None:
+    dup = {"type": "thinking", "thinking": "", "signature": "same-signature"}
+    job = write(tmp_path, [
+        user("2026-11-01T10:00:01.000Z", "go"),
+        assistant("2026-11-01T10:00:02.000Z", "mA", [dup]),
+        assistant("2026-11-01T10:00:02.100Z", "mA", [dup]),  # the same line written twice
+        assistant("2026-11-01T10:00:02.200Z", "mA", [{"type": "thinking", "thinking": "t", "signature": "other"}]),
+    ])
+    plans, st = plans_of(job, tmp_path)
+    assert (st.thinking_total, st.thinking_text, st.thinking_empty) == (2, 1, 1)
+    assert llms(plans)[0].attrs["thinking.blocks"] == 2
+
+
+# ---------------------------------------------------------------- --reconcile and the live watch
+
+
+def reconcile_root(tmp_path: Path) -> Path:
+    root = tmp_path / "root"
+    (root / "sess-sub" / "subagents").mkdir(parents=True)
+    rows = exact_rows() + [
+        assistant("2026-11-01T10:00:05.000Z", "mT", [{"type": "thinking", "thinking": "deep thought", "signature": "k1"}]),
+        assistant("2026-11-01T10:00:05.100Z", "mT", [{"type": "thinking", "thinking": "", "signature": "k2"}]),
+        assistant("2026-11-01T10:00:05.200Z", "mT", [{"type": "thinking", "thinking": "", "signature": "k2"}]),  # repeated line
+    ]
+    (root / "main.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (root / "sess-sub" / "subagents" / "agent-x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in exact_rows()))
+    return root
+
+
+def test_reconcile_counts_agree_and_include_subagents(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cap = capsys
+    rc = b.main(["--reconcile", "--root", str(reconcile_root(tmp_path)), "--text-dir", str(tmp_path / "t")])
+    out = cap.readouterr().out
+    assert rc == 0 and "RESULT OK" in out
+    assert "thinking blocks total: transcript=2 would_emit=2 OK" in out
+    assert "thinking blocks with text: transcript=1 would_emit=1 OK" in out
+    assert "api-request records (distinct id): transcript=2 would_emit=2 OK" in out  # same ids in both files: distinct
+    assert "api-request-blob records (distinct hash): transcript=1 would_emit=1 OK" in out
+    assert "api-request-shape records (distinct hash): transcript=1 would_emit=1 OK" in out
+    assert "sessions with api-request* records: transcript=2 would_emit=2 OK" in out  # main + the subagent's parent
+    assert not (tmp_path / "t").exists()  # a dry run writes nothing
+
+
+def test_reconcile_report_names_every_difference() -> None:
+    raw, emit = b.Counts(think_total=3, think_text=2, think_empty=1, refs={"a", "b"}), b.Counts(think_total=2, think_text=2, refs={"a"})
+    diffs = b.reconcile_report(raw, emit)
+    assert "thinking blocks total" in diffs and "thinking blocks empty (signature only)" in diffs
+    assert "api-request records (distinct id)" in diffs and "thinking blocks with text" not in diffs
+
+
+def test_reconcile_fails_when_a_request_would_be_dropped(tmp_path: Path) -> None:
+    raw, emit = b.Counts(), b.Counts()
+    job = write(tmp_path, exact_rows())
+    b.scan_raw(job.path, raw, "s1")
+    plans, _ = plans_of(job, tmp_path)
+    for sp in plans:
+        if sp.kind == "LLM" and sp.attrs.get("input.exact.ref") != "rq2":  # forget the unanswered request
+            b.count_emitted(emit, sp.attrs, "s1")
+    assert "api-request records (distinct id)" in b.reconcile_report(raw, emit)
+
+
+def test_trailing_request_waits_until_the_file_is_final(tmp_path: Path) -> None:
+    rows = exact_rows()[:5] + [exact_rows()[5]]  # ends with rq2 and no later assistant record
+    job = write(tmp_path, rows)
+    st = b.Stats()
+    live = b.build_plan(job, b.Cfg(text_dir=tmp_path / "t"), st, {})
+    assert st.exact_orphans == 0 and len(llms(live)) == 1
+    st2 = b.Stats()
+    done = b.build_plan(job, b.Cfg(text_dir=tmp_path / "t", final=True), st2, {})
+    assert st2.exact_orphans == 1 and len(llms(done)) == 2
+
+
+def test_watch_new_block_carries_reasoning_and_exact_request(tmp_path: Path) -> None:
+    rows = exact_rows()
+    f = tmp_path / "w.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows[:5]))
+    job = b.Job(f, "w.jsonl", "w", False)
+    far = b.to_ns("2026-11-01T12:00:00.000Z")
+    settle = 30 * 10**9
+    fp1 = b.build_parts(job, b.Cfg(text_dir=tmp_path / "t"), b.Stats(), {})
+    out1, prog = b.select(fp1, b.Progress(), far, settle)
+    assert sum(1 for s in out1 if s.kind == "LLM") == 1
+    grown = rows + [
+        {"type": "api-request", "timestamp": "2026-11-01T10:00:06.000Z", "id": "rq3", "querySource": "repl_main_thread",
+         "shapeHash": "shp1", "params": {"model": "claude-sonnet-5-5"}, "keep": 3, "tail": [], "cacheControl": [], "requestDigest": "dg3"},
+        assistant("2026-11-01T10:00:07.000Z", "mN", [{"type": "thinking", "thinking": "late thought", "signature": "z"},
+                                                    {"type": "text", "text": "late reply"}], requestRef="rq3"),
+        user("2026-11-01T10:00:09.000Z", "next"),
+    ]
+    f.write_text("".join(json.dumps(r) + "\n" for r in grown))
+    fp2 = b.build_parts(job, b.Cfg(text_dir=tmp_path / "t"), b.Stats(), {})
+    out2, _ = b.select(fp2, prog, far, settle)
+    new = [s for s in out2 if s.name == "llm_request" and s.attrs.get("message.id") == "mN"]
+    assert len(new) == 1
+    assert parts(new[0].attrs)[0] == ("reasoning", "late thought")
+    assert new[0].attrs["input.source"] == "exact" and new[0].attrs["input.exact.ref"] == "rq3"
