@@ -89,3 +89,83 @@ def test_reasoning_text_is_masked_and_long_text_keeps_a_pointer(tmp_path: Path) 
     assert secret not in got[0][1] and "[masked:sk]" in got[0][1]
     assert got[1][0] == "reasoning" and "full text in" in got[1][1] and st.truncated == 1
     assert any((tmp_path / "text").rglob("*thinking1.txt"))
+
+
+# ---------------------------------------------------------------- exact request
+
+SECRET = "sk-" + "Zq9Xw3Lm" * 4
+
+
+def sha(s: str) -> str:
+    import hashlib
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+H_USER = sha('{"content":"first typed prompt","role":"user"}')  # a transcript message, hashed by hand
+H_BLOB = sha("blob-body-hash")  # any 64-hex name: a blob record carries its own hash
+H_GONE = sha("stored nowhere")
+
+
+def exact_rows() -> list[dict[str, object]]:
+    return [
+        {"type": "api-request-shape", "timestamp": "2026-11-01T10:00:00.500Z", "shapeHash": "shp1",
+         "shape": {"system": [{"type": "text", "text": f"You are helpful. key {SECRET}"}],
+                   "tools": [{"name": "Read", "description": "reads"}, {"name": "Bash", "description": "runs"}]}},
+        user("2026-11-01T10:00:01.000Z", "first typed prompt"),
+        {"type": "api-request-blob", "sessionId": "s1", "hash": H_BLOB,
+         "message": {"role": "user", "content": [{"type": "text", "text": f"reminder with token {SECRET}"}]}},
+        {"type": "api-request", "timestamp": "2026-11-01T10:00:01.500Z", "id": "rq1", "querySource": "repl_main_thread",
+         "shapeHash": "shp1", "params": {"model": "claude-sonnet-5-5", "max_tokens": 10}, "keep": 2,
+         "tail": [H_USER, H_BLOB, H_GONE], "cacheControl": [{"path": ["system", 0], "value": {"type": "ephemeral"}}],
+         "requestDigest": "dg1"},
+        assistant("2026-11-01T10:00:02.000Z", "mA", [{"type": "text", "text": "answer a"}], requestRef="rq1"),
+        {"type": "api-request", "timestamp": "2026-11-01T10:00:03.000Z", "id": "rq2", "querySource": "sdk",
+         "shapeHash": "shp1", "params": {"model": "claude-sonnet-5-5"}, "keep": 0, "tail": [], "cacheControl": [],
+         "requestDigest": "dg2"},
+        assistant("2026-11-01T10:00:04.000Z", "mB", [{"type": "text", "text": "answer b"}]),
+    ]
+
+
+def test_message_hash_matches_a_hand_computed_hash() -> None:
+    assert b.message_hash("user", "first typed prompt") == H_USER
+
+
+def test_exact_request_replaces_the_rebuilt_input(tmp_path: Path) -> None:
+    plans, st = plans_of(write(tmp_path, exact_rows()), tmp_path)
+    a, orphan, bb = [p.attrs for p in llms(plans)]  # the unanswered request sits between the two replies
+    assert a["input.source"] == "exact" and a["input.exact.ref"] == "rq1"
+    assert a["llm.input_messages.0.message.role"] == "system"
+    head = str(a["llm.input_messages.0.message.content"])
+    assert "claude-sonnet-5-5" in head and "keep: 2" in head and "request digest: dg1" in head
+    assert "system 1 block(s)" in head and "tools 2: Read, Bash" in head and "shp1" in head
+    assert [a[f"llm.input_messages.{i}.message.role"] for i in (1, 2, 3)] == ["user", "user", "user"]
+    assert "first typed prompt" in str(a["llm.input_messages.1.message.content"]) and "· transcript]" in str(a["llm.input_messages.1.message.content"])
+    assert "· blob]" in str(a["llm.input_messages.2.message.content"])
+    assert H_GONE in str(a["llm.input_messages.3.message.content"]) and "· unresolved]" in str(a["llm.input_messages.3.message.content"])
+    assert (a["input.exact.tail_total"], a["input.exact.tail_blob"], a["input.exact.tail_transcript"], a["input.exact.tail_unresolved"]) == (3, 1, 1, 1)
+    assert "input.rebuilt_value" in a
+    assert bb["input.source"] == "rebuilt" and "input.rebuilt_value" not in bb  # a call with no api-request record
+    assert orphan["request.no_reply"] is True and orphan["input.source"] == "exact"
+    assert orphan["llm.token_count.total"] == 0
+    assert (st.exact_requests, st.exact_attached, st.exact_orphans) == (2, 1, 1)
+    assert dict(st.exact_tail) == {"transcript": 1, "blob": 1, "unresolved": 1}
+
+
+def test_exact_request_masks_secrets_and_saves_shape_files(tmp_path: Path) -> None:
+    plans, _ = plans_of(write(tmp_path, exact_rows()), tmp_path)
+    a = llms(plans)[0].attrs
+    blob_line = str(a["llm.input_messages.2.message.content"])
+    assert SECRET not in blob_line and "[masked:sk]" in blob_line
+    assert SECRET not in str(a["input.value"])
+    system = (tmp_path / "text" / "_shapes" / "shp1-system.txt").read_text()
+    assert SECRET not in system and "[masked:sk]" in system
+    assert "Bash" in (tmp_path / "text" / "_shapes" / "shp1-tools.json").read_text()
+    assert str(tmp_path / "text" / "_shapes" / "shp1-system.txt") in str(a["llm.input_messages.0.message.content"])
+
+
+def test_exact_request_dry_run_writes_nothing(tmp_path: Path) -> None:
+    st = b.Stats()
+    cfg = b.Cfg(text_dir=tmp_path / "text", write_images=False)
+    plans = b.build_plan(write(tmp_path, exact_rows()), cfg, st, {})
+    assert "full text not saved" in str(llms(plans)[0].attrs["llm.input_messages.0.message.content"])
+    assert not (tmp_path / "text").exists()

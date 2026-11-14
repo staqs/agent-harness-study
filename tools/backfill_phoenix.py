@@ -48,7 +48,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
 LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
@@ -128,6 +128,10 @@ class Stats:
     notices: int = 0  # background agent results (queued_command task-notification)
     attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
+    exact_requests: int = 0  # api-request records read
+    exact_attached: int = 0  # ... attached to the model call that answered them
+    exact_orphans: int = 0  # ... with no reply in the file: emitted as their own model-call span
+    exact_tail: Counter[str] = field(default_factory=Counter)  # tail entries by where the body came from
     thinking_total: int = 0  # thinking blocks seen; each becomes one reasoning part in its model-call span
     thinking_text: int = 0  # ... with text
     thinking_empty: int = 0  # ... signature only (Claude Code stored no text)
@@ -282,6 +286,23 @@ class ToolRes:
 
 
 @dataclass
+class TailMsg:
+    role: str
+    source: str  # blob (api-request-blob record), transcript (an earlier record of the file) or unresolved
+    hash: str
+    txt: Txt
+
+
+@dataclass
+class Exact:
+    """The request as the transcript stored it: head = params, shape (system and tools), keep, cache control."""
+    ref: str
+    query_source: str
+    head: Txt
+    tail: list[TailMsg]
+
+
+@dataclass
 class Msg:
     mid: str
     model: str
@@ -296,6 +317,9 @@ class Msg:
     end: int = 0
     last_ts: int = 0
     finished: bool = False  # a later record exists in the file
+    req_ref: str = ""  # requestRef of the assistant record = id of its api-request record
+    exact: Exact | None = None
+    no_reply: bool = False  # an api-request record whose model call has no assistant message in the file
 
 
 @dataclass
@@ -421,6 +445,132 @@ def attachment_text(a: dict[str, object]) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- the exact request (api-request* records)
+
+EXACT_TYPES = ("api-request", "api-request-shape", "api-request-blob")
+
+
+def message_hash(role: str, content: object) -> str:
+    """How Claude Code names a stored message: sha256 of the canonical JSON of {role, content}
+    (checked 2026-11-14 against api-request-blob records: a blob's own hash equals this)."""
+    raw = json.dumps({"role": role, "content": content}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def content_text(content: object) -> str:
+    """A stored message body as plain text: text blocks as they are, other blocks as one labelled line."""
+    if isinstance(content, str):
+        return content
+    out: list[str] = []
+    for b in as_list(content):
+        bd = as_dict(b)
+        bt = as_str(bd.get("type"))
+        if bt == "text":
+            out.append(as_str(bd.get("text")))
+        elif bt == "tool_use":
+            out.append(f"[tool_use {as_str(bd.get('name'))} {as_str(bd.get('id'))}] {json.dumps(bd.get('input'), ensure_ascii=False, default=str)}")
+        elif bt == "tool_result":
+            out.append(f"[tool_result {as_str(bd.get('tool_use_id'))}] {content_text(bd.get('content'))}")
+        elif bt == "thinking":
+            out.append(f"[thinking] {as_str(bd.get('thinking')) or '(signature only)'}")
+        elif bt == "image":
+            out.append("[image]")
+        else:
+            out.append(f"[{bt or 'block'}] {json.dumps(bd, ensure_ascii=False, default=str)}")
+    return "\n".join(out)
+
+
+def write_text(cfg: Cfg, path: Path, text: str) -> bool:
+    """Save text (already masked) under text_dir, mode 700 directories; same size means already saved."""
+    if not cfg.write_images:
+        return False
+    try:
+        for d in (cfg.text_dir, path.parent):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            d.chmod(0o700)
+        data = text.encode("utf-8")
+        if not (path.is_file() and path.stat().st_size == len(data)):
+            path.write_bytes(data)
+        return True
+    except OSError:
+        return False
+
+
+def shape_summary(cfg: Cfg, stats: Stats, shape_hash: str, shape: dict[str, object]) -> str:
+    """One short block for the span; the full system text and the full tool definitions go to files."""
+    if not shape:
+        return f"shape {shape_hash}: not stored in this file"
+    system = [as_dict(x) for x in as_list(shape.get("system"))]
+    system_text = "\n\n".join(as_str(x.get("text")) or json.dumps(x, ensure_ascii=False) for x in system)
+    tools = as_list(shape.get("tools"))
+    names = ", ".join(as_str(as_dict(t).get("name")) or "?" for t in tools)
+    tools_json = json.dumps(tools, ensure_ascii=False, indent=1, default=str)
+    if cfg.mask:
+        system_text, tools_json = mask_text(system_text, stats), mask_text(tools_json, stats)
+    sp = cfg.text_dir / "_shapes" / f"{safe(shape_hash)}-system.txt"
+    tp = cfg.text_dir / "_shapes" / f"{safe(shape_hash)}-tools.json"
+    ok = write_text(cfg, sp, system_text) and write_text(cfg, tp, tools_json)
+    where_s = f"full text in {sp}" if ok else "full text not saved"
+    where_t = f"full definitions in {tp}" if ok else "full definitions not saved"
+    return (f"shape {shape_hash}: system {len(system)} block(s), {len(system_text)} chars, {where_s}; "
+            f"tools {len(tools)}: {names}, {where_t}")
+
+
+def build_exact(cfg: Cfg, stats: Stats, w: Callable[[str], str], row: dict[str, object], shapes: dict[str, dict[str, object]],
+                blobs: dict[str, dict[str, object]], hist: dict[str, tuple[str, object]],
+                shape_lines: dict[str, str]) -> Exact:
+    ref = as_str(row.get("id"))
+    sh = as_str(row.get("shapeHash"))
+    if sh not in shape_lines:
+        shape_lines[sh] = shape_summary(cfg, stats, sh, shapes.get(sh, {}))
+    tail_hashes = [as_str(h) for h in as_list(row.get("tail"))]
+    head_text = "\n".join([
+        f"exact request {ref}",
+        f"query source: {as_str(row.get('querySource'))}; model: {as_str(as_dict(row.get('params')).get('model'))}",
+        f"params: {json.dumps(row.get('params'), ensure_ascii=False, default=str)}",
+        shape_lines[sh],
+        f"keep: {as_int(row.get('keep'))} message(s) before the tail (not repeated here)",
+        f"cache control: {json.dumps(row.get('cacheControl'), ensure_ascii=False, default=str)}",
+        f"request digest: {as_str(row.get('requestDigest'))}",
+        f"tail: {len(tail_hashes)} message(s), shown as the messages that follow",
+    ])
+    tail: list[TailMsg] = []
+    for i, h in enumerate(tail_hashes):
+        blob = as_dict(blobs.get(h)) if h in blobs else None
+        if blob is not None:
+            src, role, content = "blob", as_str(as_dict(blob.get("message")).get("role")), as_dict(blob.get("message")).get("content")
+        elif h in hist:
+            src, (role, content) = "transcript", hist[h]
+        else:
+            src, role, content = "unresolved", "user", None
+        stats.exact_tail[src] += 1
+        if src == "unresolved":
+            tail.append(TailMsg(role, src, h, Txt(f"(message body not stored anywhere in the transcript; hash {h})", 0)))
+        else:
+            tail.append(TailMsg(role, src, h, clip(cfg, stats, content_text(content), w(f"{ref}-tail{i}"))))
+    return Exact(ref, as_str(row.get("querySource")), clip(cfg, stats, head_text, w(f"{ref}-head")), tail)
+
+
+def history_index(hist: list[tuple[str, str, object]]) -> dict[str, tuple[str, object]]:
+    """hash -> (role, content) for the messages of the transcript itself. An assistant message is written
+    as several records (one block each) under one message.id, so each growing state is indexed, with and
+    without thinking blocks; a plain string body is also indexed in its one-text-block form."""
+    idx: dict[str, tuple[str, object]] = {}
+    grown: dict[str, list[object]] = {}
+    for role, mid, content in hist:
+        idx[message_hash(role, content)] = (role, content)
+        if isinstance(content, str):
+            blk: list[object] = [{"type": "text", "text": content}]
+            idx[message_hash(role, blk)] = (role, blk)
+        if role == "assistant" and isinstance(content, list):
+            acc = grown.setdefault(mid, [])
+            acc.extend(content)
+            idx[message_hash(role, acc)] = (role, list(acc))
+            plain = [x for x in acc if as_dict(x).get("type") != "thinking"]
+            idx[message_hash(role, plain)] = (role, plain)
+    return idx
+
+
 def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed:
     p = Parsed(session_id=session_id)
     stamps: list[int] = []  # one per timestamped record; a message ends at the NEXT record
@@ -429,6 +579,10 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
     pending: list[Inp] = []
     turn: Turn | None = None
     prior = 0
+    reqs: dict[str, tuple[dict[str, object], int, int, Turn | None]] = {}  # api-request id -> (row, ts, pos, turn then)
+    shapes: dict[str, dict[str, object]] = {}
+    blobs: dict[str, dict[str, object]] = {}
+    hist: list[tuple[str, str, object]] = []  # (role, message id, content) of every user and assistant record
 
     def w(name: str) -> str:
         return f"{safe(session_id)}/{safe(name)}"
@@ -443,9 +597,18 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         p.branch = p.branch or as_str(r.get("gitBranch"))
         p.cwd = p.cwd or as_str(r.get("cwd"))
         typ = as_str(r.get("type"))
-        if typ not in ("attachment", "user", "assistant"):
+        if typ not in ("attachment", "user", "assistant") and typ not in EXACT_TYPES:
             stats.skipped[f"record:{typ or 'none'}"] += 1
-        if typ == "attachment":
+        if typ == "api-request":
+            rid = as_str(r.get("id"))
+            if rid:
+                stats.exact_requests += 1
+                reqs[rid] = (r, ts, pos, turn)
+        elif typ == "api-request-shape":
+            shapes[as_str(r.get("shapeHash"))] = as_dict(r.get("shape"))
+        elif typ == "api-request-blob":
+            blobs[as_str(r.get("hash"))] = r
+        elif typ == "attachment":
             a = as_dict(r.get("attachment"))
             label = as_str(a.get("type")) or "attachment"
             cls = attachment_class(label)
@@ -475,6 +638,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                                    clip_short(cfg, stats, attachment_text(a), w(f"{uid}-attachment")), kind="system_injected"))
         elif typ == "user":
             content = as_dict(r.get("message")).get("content")
+            hist.append((as_str(as_dict(r.get("message")).get("role")) or "user", "", content))
             blocks = as_list(content)
             for b in blocks:
                 if as_dict(b).get("type") not in ("text", "tool_result", "image"):
@@ -509,6 +673,8 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         elif typ == "assistant":
             m = as_dict(r.get("message"))
             mid = as_str(m.get("id")) or as_str(r.get("uuid"))
+            if "content" in m:
+                hist.append(("assistant", mid, m.get("content")))
             usage = as_dict(m.get("usage"))
             cc = as_dict(usage.get("cache_creation"))
             u = {
@@ -537,6 +703,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                 msg.usage = u  # identical usage on every line; the last line wins
                 msg.last_pos = pos
             msg.last_ts = ts or msg.last_ts
+            msg.req_ref = msg.req_ref or as_str(r.get("requestRef"))
             for b in as_list(m.get("content")):
                 bd = as_dict(b)
                 bt = as_str(bd.get("type"))
@@ -555,6 +722,8 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
                         msg.tools.append(ToolUse(tid, as_str(bd.get("name")), clip(cfg, stats, args, w(f"{tid}-input"))))
                 else:
                     stats.skipped[f"block:{bt or 'none'}"] += 1
+    if reqs:
+        attach_exact(p, cfg, stats, w, msgs, reqs, shapes, blobs, hist)
     prev_end = 0
     for t in p.turns:
         for m in t.msgs:
@@ -572,6 +741,37 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         t.idle_ms = max(0, (t.start - prev_end) // 1_000_000) if prev_end else 0
         prev_end = t.end
     return assign_tasks(p, "", "")
+
+
+def attach_exact(p: Parsed, cfg: Cfg, stats: Stats, w: Callable[[str], str], msgs: dict[str, Msg],
+                 reqs: dict[str, tuple[dict[str, object], int, int, Turn | None]], shapes: dict[str, dict[str, object]],
+                 blobs: dict[str, dict[str, object]], hist: list[tuple[str, str, object]]) -> None:
+    """Join api-request records to the model call that answered them (assistant.requestRef == api-request.id).
+    A request with no answer in the file becomes its own model-call span (no reply stored): none is dropped."""
+    idx = history_index(hist)
+    shape_lines: dict[str, str] = {}
+    by_ref: dict[str, list[Msg]] = {}
+    for m in msgs.values():
+        if m.req_ref:
+            by_ref.setdefault(m.req_ref, []).append(m)
+    for rid, (row, ts, pos, rturn) in reqs.items():
+        ex = build_exact(cfg, stats, w, row, shapes, blobs, idx, shape_lines)
+        if rid in by_ref:
+            for m in by_ref[rid]:
+                m.exact = ex
+            stats.exact_attached += 1
+            continue
+        turn = rturn or (p.turns[0] if p.turns else None)
+        if turn is None:
+            turn = Turn(ts, ts, Txt("(no typed prompt)", 0), [], key="turn:implicit")
+            p.turns.append(turn)
+            stats.turns += 1
+        zero = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "cc5m": 0, "cc1h": 0}
+        model = as_str(as_dict(row.get("params")).get("model")) or "unknown"
+        o = Msg(f"req:{rid}", model, ts, pos, zero, last_ts=ts, no_reply=True, exact=ex, req_ref=rid)
+        turn.msgs.append(o)
+        turn.msgs.sort(key=lambda x: x.start)
+        stats.exact_orphans += 1
 
 
 def assign_tasks(p: Parsed, seed: str, seed_source: str) -> Parsed:
@@ -648,6 +848,25 @@ def tag(i: Inp) -> str:
     return f"{i.kind} · {i.label}" if i.kind else i.label
 
 
+def add_exact_input(a: dict[str, AttrVal], ex: Exact) -> None:
+    """Input side of a model call whose request the transcript stored: the head as a system message, then the
+    tail messages with their own roles. Each tail message says where its body came from."""
+    a["input.exact.ref"] = ex.ref
+    a["input.exact.query_source"] = ex.query_source
+    a["input.exact.tail_total"] = len(ex.tail)
+    for src in ("blob", "transcript", "unresolved"):
+        a[f"input.exact.tail_{src}"] = sum(1 for x in ex.tail if x.source == src)
+    a["llm.input_messages.0.message.role"] = "system"
+    a["llm.input_messages.0.message.content"] = ex.head.text
+    shown = [f"[exact request]\n{ex.head.text}"]
+    for i, tm in enumerate(ex.tail[: MAX_MSGS - 1], start=1):
+        label = f"[tail {i} of {len(ex.tail)} · {tm.source}] {tm.txt.text}"
+        a[f"llm.input_messages.{i}.message.role"] = tm.role
+        a[f"llm.input_messages.{i}.message.content"] = label
+        shown.append(f"[{tm.role}] {label}")
+    a["input.value"] = "\n\n".join(shown)
+
+
 def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
     u = m.usage
     prompt = u["input"] + u["cache_read"] + u["cache_creation"]
@@ -678,7 +897,10 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
         "context.system_injected_inputs": sum(1 for i in m.inputs if i.kind == "system_injected"),
     }
     a.update(task_attrs(t))
-    for i, inp in enumerate(m.inputs[:MAX_MSGS]):
+    if m.exact:
+        add_exact_input(a, m.exact)
+    a["input.source"] = "exact" if m.exact else "rebuilt"
+    for i, inp in enumerate([] if m.exact else m.inputs[:MAX_MSGS]):
         base = f"llm.input_messages.{i}.message"
         a[f"{base}.role"] = inp.role
         if inp.images:
@@ -691,8 +913,15 @@ def llm_attrs(m: Msg, t: Turn, sid: str) -> dict[str, AttrVal]:
                 a[f"{base}.contents.{n}.message_content.image.image.url"] = img.data_uri or f"file://{img.path}"
         else:
             a[f"{base}.content"] = f"[{tag(inp)}] {inp.txt.text}"
-    a["input.value"] = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
+    rebuilt = "\n\n".join(f"[{tag(i)}] {i.txt.text}" for i in m.inputs[:MAX_MSGS]) or "(no new input)"
+    if m.exact:
+        a["input.rebuilt_value"] = rebuilt  # what the transcript's new records add; kept next to the exact request
+    else:
+        a["input.value"] = rebuilt
     reply = "\n".join(x.text for x in m.texts)
+    if m.no_reply:
+        a["request.no_reply"] = True
+        reply = "(no reply stored: the transcript has this request and no assistant message for it)"
     o = "llm.output_messages.0.message"
     a[f"{o}.role"] = "assistant"
     # Reasoning is one native OpenInference "reasoning" content part per thinking block (Phoenix draws it as a
@@ -1067,6 +1296,10 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         tot.stats.midturn += st.midturn
         tot.stats.notices += st.notices
         tot.stats.shortened += st.shortened
+        tot.stats.exact_requests += st.exact_requests
+        tot.stats.exact_attached += st.exact_attached
+        tot.stats.exact_orphans += st.exact_orphans
+        tot.stats.exact_tail.update(st.exact_tail)
         tot.stats.thinking_total += st.thinking_total
         tot.stats.thinking_text += st.thinking_text
         tot.stats.thinking_empty += st.thinking_empty
@@ -1094,6 +1327,8 @@ def print_totals(tot: Totals) -> None:
     print(f"IMAGES inlined={s.images_inlined} path_only={s.images_path_only} undecodable={s.images_bad} decoded_bytes={s.images_bytes}")
     print(f"ATTACHMENT type|class counts={dict(s.attach.most_common())}")
     print(f"OWNER mid-turn messages rendered as turns={s.midturn}; agent results rendered={s.notices}; system lines shortened (full text in files)={s.shortened}")
+    print(f"EXACT requests={s.exact_requests} attached_to_a_call={s.exact_attached} no_reply_spans={s.exact_orphans} "
+          f"tail_entries_by_source={dict(s.exact_tail)}")
     print(f"THINKING blocks total={s.thinking_total} with_text={s.thinking_text} empty_signature_only={s.thinking_empty}")
     print(f"CUT fields={s.truncated} largest={s.largest_cut} chars; SKIPPED types (not turned into spans)={dict(s.skipped)}")
     n = sum(tot.by_source.values())
