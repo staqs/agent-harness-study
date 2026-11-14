@@ -351,14 +351,153 @@ def test_flip_refuses_a_task_named_earlier_unless_allowed(tmp_path: Path) -> Non
     arms = tmp_path / "arms.jsonl"
     now = "2026-11-14T12:00:00Z"
     with pytest.raises(SystemExit, match="named in 1 transcript"):
-        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # exact id; task is a different id
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # exact id; task is a different id
     assert not arms.exists()
     with pytest.raises(SystemExit):
-        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # assistant text counts too
-    rec = h.flip("task", "LOW", arms, random.Random(1), now, root=root, allow_earlier="operator approved baseline")
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # assistant text counts too
+    rec = h.flip("task", "LOW", arms, random.Random(1), now, root=root, allow_earlier="operator approved baseline", strict_mentions=True)
     assert rec["allow_earlier_reason"] == "operator approved baseline" and rec["earlier_mentions"] == 1
     assert len(arms.read_text().splitlines()) == 1
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # own flip command is not "earlier"
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # typed flip request: skipped too
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # mentioned only AFTER the flip time
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # own flip command is not "earlier"
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # typed flip request: skipped too
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # mentioned only AFTER the flip time
     assert "earlier_mentions" not in json.loads(arms.read_text().splitlines()[-1])
+
+
+def _tool_row(ts: str, mid: str, name: str, inp: dict[str, object], tid: str = "") -> dict[str, object]:
+    return {"type": "assistant", "timestamp": ts, "message": {"id": mid, "content": [
+        {"type": "tool_use", "id": tid or mid, "name": name, "input": inp}]}}
+
+
+def _flip_root(tmp_path: Path, rows: list[dict[str, object]]) -> Path:
+    import json
+    root = tmp_path / "proj"
+    root.mkdir(parents=True)
+    (root / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return root
+
+
+_NOW = "2026-11-14T12:00:00Z"
+
+
+def test_flip_ignores_text_and_read_mentions(tmp_path: Path) -> None:  # (a)
+    import random
+    rows = [
+        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at task"}},
+        {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [{"type": "text", "text": "task is next"}]}},
+        _tool_row("2026-11-14T08:02:00Z", "b", "Read", {"file_path": "/x/task.md"}),
+    ]
+    root = _flip_root(tmp_path, rows)
+    assert "arm" in h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+
+
+def test_flip_refuses_builder_dispatch(tmp_path: Path) -> None:  # (b)
+    import random
+    import pytest
+    for i, inp in enumerate([{"prompt": "Board task task — fix it", "model": "sonnet"},
+                             {"prompt": "Board task task — fix it", "subagent_type": "worktree-builder"}]):
+        root = _flip_root(tmp_path / f"r{i}", [_tool_row("2026-11-14T08:00:00Z", "a", "Agent", inp)])
+        with pytest.raises(SystemExit, match="builder dispatch"):
+            h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+
+
+def test_flip_refuses_worktree_or_branch_creation(tmp_path: Path) -> None:  # (c)
+    import random
+    import pytest
+    cmds = ["git worktree add ../w/p9-3-3 -b p9-3-3 origin/main  # task", "bash wt.sh x task", "git checkout -b fix/task"]
+    for i, c in enumerate(cmds):
+        root = _flip_root(tmp_path / f"r{i}", [_tool_row("2026-11-14T08:00:00Z", "a", "Bash", {"command": c})])
+        with pytest.raises(SystemExit, match="worktree or branch"):
+            h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+
+
+def test_flip_refuses_pr_create(tmp_path: Path) -> None:  # (d)
+    import random
+    import pytest
+    root = _flip_root(tmp_path, [_tool_row("2026-11-14T08:00:00Z", "a", "Bash", {"command": "gh pr create --title 'task fix'"})])
+    with pytest.raises(SystemExit, match="pr create"):
+        h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+
+
+def test_flip_allows_planner_dispatch_and_later_and_other_ids(tmp_path: Path) -> None:  # (e)
+    import random
+    rows = [
+        _tool_row("2026-11-14T08:00:00Z", "a", "Agent", {"prompt": "plan task", "model": "opus", "subagent_type": "Plan"}),
+        _tool_row("2026-11-14T08:01:00Z", "b", "Agent", {"prompt": "search task", "model": "haiku"}),
+        _tool_row("2026-11-14T08:02:00Z", "c", "Bash", {"command": "git worktree add ../w -b x  # task"}),
+        _tool_row("2026-11-14T23:00:00Z", "d", "Agent", {"prompt": "Board task task — fix it", "model": "sonnet"}),
+    ]
+    root = _flip_root(tmp_path, rows)
+    assert "arm" in h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+
+
+def test_flip_strict_mentions_restores_old_refusal(tmp_path: Path) -> None:  # (f)
+    import random
+    import pytest
+    rows = [{"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at task"}}]
+    root = _flip_root(tmp_path, rows)
+    with pytest.raises(SystemExit, match="named in 1 transcript"):
+        h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root, strict_mentions=True)
+
+
+def test_flip_evidence_dedupes_and_reads_subagent_files(tmp_path: Path) -> None:
+    import json
+    rows = [_tool_row("2026-11-14T08:00:00Z", "m1", "Bash", {"command": "gh pr create task"}, tid="t1"),
+            _tool_row("2026-11-14T08:00:01Z", "m1", "Bash", {"command": "gh pr create task"}, tid="t1")]
+    root = _flip_root(tmp_path, rows)
+    sub = root / "s" / "subagents"
+    sub.mkdir(parents=True)
+    (sub / "agent-1.jsonl").write_text(json.dumps(_tool_row("2026-11-14T08:05:00Z", "m2", "Bash", {"command": "git checkout -b task"})) + "\n")
+    found = h.work_started_evidence(root, "task", _NOW)
+    assert sorted(k for k, _ in found) == ["pr create", "worktree or branch"]
+
+
+def _found(tmp_path: Path, name: str, inp: dict[str, object], task: str) -> list[tuple[str, str]]:
+    root = _flip_root(tmp_path, [_tool_row("2026-11-14T08:00:00Z", "a", name, inp)])
+    return h.work_started_evidence(root, task, _NOW)
+
+
+def test_evidence_ignores_command_words_inside_a_heredoc(tmp_path: Path) -> None:
+    cmd = "tools/dev/note.sh task x <<'TEXT'\nran gh pr create and git worktree add for task\nTEXT\n"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
+    cmd2 = "cat <<EOF\ngit checkout -b task\nEOF\necho done"
+    assert _found(tmp_path / "x", "Bash", {"command": cmd2}, "task") == []
+    cmd3 = "note.sh task --note 'then gh pr create for task'"
+    assert _found(tmp_path / "y", "Bash", {"command": cmd3}, "task") == []
+
+
+def test_evidence_needs_command_and_id_on_the_same_line(tmp_path: Path) -> None:
+    cmd = "echo task\ngit worktree add ../x -b other"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
+    cmd2 = "echo hi\ncd r && git worktree add ../x -b p9-8-2-fix origin/develop"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": cmd2}, "task")] == ["worktree or branch"]
+
+
+def test_evidence_search_agent_listing_ids_is_not_a_builder(tmp_path: Path) -> None:
+    inp = {"prompt": "check task, task and task against code", "model": "sonnet"}
+    assert _found(tmp_path, "Agent", inp, "task") == []
+
+
+def test_evidence_status_line_listing_ids_does_not_count(tmp_path: Path) -> None:
+    assert _found(tmp_path, "Bash", {"command": "echo 'open: task task, then wt.sh later'"}, "task") == []
+
+
+def test_evidence_real_builder_brief_counts(tmp_path: Path) -> None:
+    inp = {"prompt": "Board task task — fix the thing\nalso see task", "model": "sonnet"}
+    assert [k for k, _ in _found(tmp_path, "Agent", inp, "task")] == ["builder dispatch"]
+    assert _found(tmp_path / "x", "Agent", inp, "task") == []
+
+
+def test_evidence_flat_branch_forms_match_without_prefix_collisions(tmp_path: Path) -> None:
+    c = "git worktree add ../x -b p2581downloadmodel origin/develop"
+    assert [k for k, _ in _found(tmp_path, "Bash", {"command": c}, "task")] == ["worktree or branch"]
+    c2 = "git checkout -b p3-2-16"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": c2}, "task")] == ["worktree or branch"]
+    assert _found(tmp_path / "y", "Bash", {"command": "git checkout -b p3216x"}, "task") == []
+    assert _found(tmp_path / "z", "Bash", {"command": "git checkout -b p3-2-160"}, "task") == []
+    assert _found(tmp_path / "w", "Bash", {"command": "git checkout -b p3216"}, "task") == []
+
+
+def test_evidence_short_flat_form_needs_a_branch_word(tmp_path: Path) -> None:
+    c = "product=$PWD/../p316.json git push\ngh pr create --body-file p316-pr.md --title x"
+    assert _found(tmp_path, "Bash", {"command": c}, "task") == []
