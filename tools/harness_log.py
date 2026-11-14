@@ -451,8 +451,30 @@ def map_tasks(root: Path) -> dict[str, dict[str, int]]:
     return out
 
 
-def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str) -> dict[str, object]:
-    """Record one coin flip per task BEFORE the task starts. HIGH risk never flips. One flip per task."""
+def earlier_mentions(root: Path, task: str, before: str) -> tuple[int, str]:
+    """(records, first timestamp) of transcript records before `before` that name `task` exactly (typed user text and
+    assistant text). Records holding a flip command are skipped: they are this flip's own invocation."""
+    n = 0
+    first = ""
+    for p in session_files(root):
+        for r in read_lines(p):
+            ts = as_str(r.get("timestamp"))
+            if not ts or ts >= before:
+                continue
+            texts = user_texts(r)
+            if r.get("type") == "assistant":
+                texts = [as_str(as_dict(b).get("text")) for b in as_list(as_dict(r.get("message")).get("content"))
+                         if as_dict(b).get("type") == "text"]
+            if any(task in TASK_RE.findall(t) and "harness_log.py flip" not in t for t in texts):
+                n += 1
+                first = min(first, ts) if first else ts
+    return n, first
+
+
+def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str,
+         root: Path | None = None, allow_earlier: str | None = None) -> dict[str, object]:
+    """Record one coin flip per task BEFORE the task starts. HIGH risk never flips. One flip per task.
+    With `root`, a task id already named in earlier transcript records is refused unless allow_earlier gives a reason."""
     risk = risk.upper()
     if risk not in ("LOW", "MEDIUM", "HIGH"):
         raise SystemExit(f"risk must be LOW, MEDIUM or HIGH, got {risk}")
@@ -461,8 +483,18 @@ def flip(task: str, risk: str, arms_path: Path, rng: random.Random, now: str) ->
     done = arms_path.read_text(encoding="utf-8").splitlines() if arms_path.exists() else []
     if any(json.loads(line).get("task_id") == task for line in done if line.strip()):
         raise SystemExit(f"{task} already flipped; one flip per task")
+    earlier = 0
+    if root is not None:
+        earlier, first = earlier_mentions(root, task, now)
+        if earlier and not allow_earlier:
+            raise SystemExit(f"{task} is named in {earlier} transcript record(s) before this flip (first at {first}); "
+                             f"the flip would not be a clean pre-registration. Rerun with --allow-earlier \"<reason>\" "
+                             f"to record it anyway.")
     rec: dict[str, object] = {"task_id": task, "risk_class": risk, "arm": rng.choice(["optional_steps_on", "optional_steps_off"]),
                               "flipped_at": now}
+    if earlier and allow_earlier:
+        rec["earlier_mentions"] = earlier
+        rec["allow_earlier_reason"] = allow_earlier
     with arms_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, sort_keys=True) + "\n")
     return rec
@@ -765,6 +797,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--date", help="assign-day: ISO date (default today, UTC)")
     ap.add_argument("--commit", action="store_true", help="assign-day: append the record (default is a dry run)")
     ap.add_argument("--init-seed", action="store_true", help="assign-day: create the seed record if missing (needs --commit)")
+    ap.add_argument("--allow-earlier", help="flip: record the flip even if the task id was named earlier; give the reason")
     ap.add_argument("--task")
     ap.add_argument("--risk")
     ap.add_argument("--arms", type=Path, default=Path(__file__).resolve().parent.parent / "log/arms.jsonl")
@@ -820,7 +853,8 @@ def main(argv: list[str]) -> int:
     elif a.command == "flip":
         if not a.task or not a.risk:
             raise SystemExit("flip needs --task and --risk")
-        emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")), None)
+        emit(flip(a.task, a.risk, a.arms, random.Random(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  a.root, a.allow_earlier), None)
     elif a.command == "assign-day":
         now_utc = datetime.now(timezone.utc)
         emit(assign_day(a.arms, a.date or now_utc.strftime("%Y-%m-%d"), now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),

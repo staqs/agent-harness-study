@@ -331,3 +331,34 @@ def test_assign_day_is_seeded_dry_by_default_and_commits_once(tmp_path: Path) ->
     assert len(arms.read_text().splitlines()) == 3
     seed = json.loads(lines[1])["seed"]
     assert [h.day_arm(seed, f"2026-12-{d:02d}") for d in range(1, 31)].count("optional_steps_on") not in (0, 30)   # rule uses both arms
+
+
+def test_flip_refuses_a_task_named_earlier_unless_allowed(tmp_path: Path) -> None:
+    import json
+    import random
+    import pytest
+    root = tmp_path / "proj"
+    root.mkdir()
+    rows = [
+        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "please start task and also task"}},
+        {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [
+            {"type": "text", "text": "claiming task now"},
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "harness_log.py flip --task task"}}]}},
+        {"type": "user", "timestamp": "2026-11-14T08:01:30Z", "message": {"content": "run harness_log.py flip --task task now"}},
+        {"type": "user", "timestamp": "2026-11-14T23:00:00Z", "message": {"content": "later mention of task"}},
+    ]
+    (root / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    arms = tmp_path / "arms.jsonl"
+    now = "2026-11-14T12:00:00Z"
+    with pytest.raises(SystemExit, match="named in 1 transcript"):
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # exact id; task is a different id
+    assert not arms.exists()
+    with pytest.raises(SystemExit):
+        h.flip("task", "LOW", arms, random.Random(1), now, root=root)          # assistant text counts too
+    rec = h.flip("task", "LOW", arms, random.Random(1), now, root=root, allow_earlier="operator approved baseline")
+    assert rec["allow_earlier_reason"] == "operator approved baseline" and rec["earlier_mentions"] == 1
+    assert len(arms.read_text().splitlines()) == 1
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # own flip command is not "earlier"
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # typed flip request: skipped too
+    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root)   # mentioned only AFTER the flip time
+    assert "earlier_mentions" not in json.loads(arms.read_text().splitlines()[-1])
