@@ -1,0 +1,4 @@
+{"type": "user", "message": {"content": "x"}, "uuid": "1"}
+{"type": "system", "subtype": "compact_boundary", "uuid": "2"}
+{"type": "user", "isCompactSummary": true, "uuid": "3", "message": {"content": "s"}}
+{"type": "user", "message": {"content": "x"}, "uuid": "4"}

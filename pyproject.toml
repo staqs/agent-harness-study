@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harness-study"
+version = "0.1.0"
+description = "Measurements and notes from running a coordinator-plus-builders agent workflow"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Emmanuel Asamoah Botwe" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+harness-study = "harness_study.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harness_study"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
