@@ -1,6 +1,6 @@
 """Per-session counts from Claude Code transcripts. Counts only, never text.
 
-Facts verified against real transcripts on 2026-11-13 (see reports/).
+Facts verified against real transcripts on 2026-11-13 (see docs/findings/).
 - Assistant lines repeat per streamed block: same message.id, identical usage.
   Tokens and tool calls are deduplicated by message.id / tool_use id.
 - A compaction writes TWO lines: a system line (subtype compact_boundary) and a
@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import secrets
 import json
+import os
 import random
 import re
 import sys
@@ -23,8 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
-# Requires a dash or dot suffix with digits: task, task. Bare P0/P2 never match.
-TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
+# Requires a dash or dot suffix with digits: T2-2.815, T1-14.33. Bare T0/T2 never match.
+TASK_RE = re.compile(r"(?<![A-Za-z0-9])T\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 # USD per million tokens: (input, output, cache read, cache write 5m). The 1h write rate is input * CACHE_1H_MULT.
 # Source: the claude-api skill (shared/prompt-caching.md: "Cache writes cost 1.25x for 5-minute TTL, 2x for 1-hour TTL";
@@ -48,7 +49,9 @@ PRICES: dict[str, tuple[float, float, float, float]] = {
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
     "claude-haiku-4-5": (1.0, 5.0, 0.10, 1.25),
 }
-DEFAULT_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
+# One Claude Code project folder (the folder that holds the session *.jsonl files).
+# Set HARNESS_STUDY_ROOT or pass --root. The default is the parent of all project folders.
+DEFAULT_ROOT = Path(os.environ.get("HARNESS_STUDY_ROOT", str(Path.home() / ".claude/projects")))
 
 
 def as_dict(v: object) -> dict[str, object]:
@@ -492,7 +495,7 @@ def logical_lines(cmd: str) -> list[str]:
 
 def id_forms_re(task: str) -> re.Pattern[str]:
     """The id as written, with dots as dashes, or with dots and dashes removed (lowercase), not followed by more id digits.
-    The short flat form (phase plus item number: p2581 for task) is looser, so it must be followed by a branch word."""
+    The short flat form (phase plus item number: t2581 for T2-2.581) is looser, so it must be followed by a branch word."""
     t = task.lower()
     forms = {t, t.replace(".", "-"), t.replace(".", "").replace("-", "")}
     alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
@@ -517,10 +520,10 @@ def bash_kind(cmd: str, task: str) -> str:
 
 
 def agent_is_builder_brief(inp: dict[str, object], task: str) -> bool:
-    """A builder brief: model sonnet or worktree-builder, AND the anchor `Board task <ID>` in the prompt."""
-    if as_str(inp.get("model")) != "sonnet" and as_str(inp.get("subagent_type")) != "worktree-builder":
+    """A builder brief: model sonnet or builder, AND the anchor `Task <ID>` in the prompt."""
+    if as_str(inp.get("model")) != "sonnet" and as_str(inp.get("subagent_type")) != "builder":
         return False
-    return re.search(rf"Board task {re.escape(task)}(?![\d])(?!\.\d)", as_str(inp.get("prompt"))) is not None
+    return re.search(rf"Task {re.escape(task)}(?![\d])(?!\.\d)", as_str(inp.get("prompt"))) is not None
 
 
 def evidence_kind(name: str, inp: dict[str, object], task: str) -> str:
@@ -533,7 +536,7 @@ def evidence_kind(name: str, inp: dict[str, object], task: str) -> str:
 
 
 def work_started_evidence(root: Path, task: str, before: str) -> list[tuple[str, str]]:
-    """(kind, timestamp) of tool calls before `before` that show work on `task` started: a builder brief (`Board task <ID>`),
+    """(kind, timestamp) of tool calls before `before` that show work on `task` started: a builder brief (`Task <ID>`),
     a worktree or branch creation, or a `gh pr create`, each naming the id (or its flat branch form) on a real command line. Main, subagent and workflow files; one entry per
     tool_use id. Kinds and times only, never record text."""
     seen: set[str] = set()
@@ -845,7 +848,7 @@ def meta_agent_type(fp: Path) -> str:
 
 def reasoning_check(root: Path, days: int | None, today: str | None = None,
                     agent_type: str | None = None) -> dict[str, object]:
-    """Counts per brief Kind and per day over subagent runs (step C6 of tracker/plans/task.md in the workspace)."""
+    """Counts per brief Kind and per day over subagent runs."""
     keys = set(window_keys(days, today)) if days is not None else None
     runs: list[RunReason] = []
     for p in session_files(root):
@@ -887,7 +890,7 @@ def self_test(fixtures: Path) -> dict[str, object]:
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="harness_log")
+    ap = argparse.ArgumentParser(prog="harness-study log")
     ap.add_argument("command", choices=["sessions", "compactions", "tasks", "cost", "by-day", "flip", "context", "recall", "reasoning-check", "assign-day"])
     ap.add_argument("--query", help="recall: text to find")
     ap.add_argument("--limit", type=int, default=5)

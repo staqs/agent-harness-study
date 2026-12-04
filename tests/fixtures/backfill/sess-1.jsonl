@@ -1,5 +1,5 @@
 {"type": "queue-operation", "timestamp": "2026-11-01T10:00:00.000Z", "sessionId": "sess-1"}
-{"type": "user", "timestamp": "2026-11-01T10:00:01.000Z", "sessionId": "sess-1", "gitBranch": "main", "cwd": "/x", "message": {"role": "user", "content": "please work on task now"}}
+{"type": "user", "timestamp": "2026-11-01T10:00:01.000Z", "sessionId": "sess-1", "gitBranch": "main", "cwd": "/x", "message": {"role": "user", "content": "please work on T2-2.815 now"}}
 {"type": "attachment", "timestamp": "2026-11-01T10:00:02.000Z", "attachment": {"type": "date", "date": "2026-11-01"}}
 {"type": "attachment", "timestamp": "2026-11-01T10:00:02.500Z", "attachment": {"type": "skill_listing", "content": "skills here"}}
 {"type": "assistant", "timestamp": "2026-11-01T10:00:03.000Z", "sessionId": "sess-1", "gitBranch": "main", "cwd": "/x", "uuid": "2026-11-01T10:00:03.000Z", "message": {"id": "msg_A", "model": "claude-sonnet-5-5", "role": "assistant", "content": [{"type": "thinking", "thinking": "I should read the file", "signature": "s"}], "usage": {"input_tokens": 10, "output_tokens": 100, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 200, "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 0}}}}

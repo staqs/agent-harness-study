@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "agent-harness-study"
+type: software
+license: MIT
+version: 0.1.0
+date-released: 2026-12-04
+authors:
+  - family-names: "Asamoah Botwe"
+    given-names: "Emmanuel"
+abstract: "Measurements and notes from running a coordinator-plus-builders workflow of AI coding agents, with the tools used to count them."

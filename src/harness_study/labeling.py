@@ -1,6 +1,6 @@
-"""Label operator messages with a local Ollama model (second reader for the corrections baseline).
+"""Label owner messages with a local Ollama model (second reader for the corrections baseline).
 
-Input: the operator-messages file written by the coordinator (entries "[date time | session]", the message,
+Input: the owner-messages file written by the coordinator (entries "[date time | session]", the message,
 then a line starting "after: "). Output: a JSONL file with one label per message (kept OUTSIDE git:
 it holds no text, only index, date, session and label). Prints counts only. Resumable.
 Stdlib only. Not for decisions: it is a cross-check of Opus labels, never the baseline itself.
@@ -20,14 +20,14 @@ LABELS = ("task_request", "question", "correction", "decision_or_answer", "appro
           "frustration_or_process_complaint", "exploration", "other")
 HEADER = re.compile(r"^\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) \| ([0-9a-f]{8})\]$")
 PROMPT = (
-    "You label ONE message from a software founder (the operator) to an AI coding assistant. Reply with exactly one label "
+    "You label ONE message from a software founder (the owner) to an AI coding assistant. Reply with exactly one label "
     "and nothing else. Labels: task_request (asks the assistant to do or build something); question (asks for "
     "information or an explanation); correction (says the assistant did or said something wrong, or did not do what "
     "was asked, or repeats an earlier instruction because it was ignored); decision_or_answer (answers a question "
     "from the assistant or makes a choice); approval_or_ok (short yes, ok, go ahead); "
     "frustration_or_process_complaint (complains about how the work is done, cost or waste, without a specific "
     "task); exploration (shares a link, idea or screenshot to discuss); other.\n"
-    "A correction needs the operator to point at something the assistant did. 'after:' shows what the assistant said "
+    "A correction needs the owner to point at something the assistant did. 'after:' shows what the assistant said "
     "just before.")
 
 
@@ -77,7 +77,7 @@ def normalise(reply: str) -> str:
     return "unparsed"
 
 
-COT = ("First reason step by step in at most three short sentences: what did the assistant just do, what is the operator "
+COT = ("First reason step by step in at most three short sentences: what did the assistant just do, what is the owner "
        "doing in this message, which label fits. Then end with a last line of exactly 'Label: <label>'.")
 
 

@@ -4,8 +4,7 @@ import hashlib
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import backfill_phoenix as b  # noqa: E402
+from harness_study import phoenix_backfill as b  # noqa: E402
 
 
 def _orig_span(rel: str, key: str) -> int:

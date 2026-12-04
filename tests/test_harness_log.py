@@ -1,8 +1,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import harness_log as h  # noqa: E402
+from harness_study import log as h  # noqa: E402
 
 FX = Path(__file__).resolve().parent / "fixtures"
 
@@ -41,14 +40,14 @@ def test_tokens_deduped_by_message_id(tmp_path: Path) -> None:
 def test_task_map_skips_meta_and_tool_results(tmp_path: Path) -> None:
     (tmp_path / "sess1.jsonl").write_text((FX / "session_tokens.jsonl").read_text())
     tm = h.map_tasks(tmp_path)
-    assert tm == {"task": {"sess1": 2}}
+    assert tm == {"T2-2.815": {"sess1": 2}}
 
 
 def test_task_regex_requires_dash_or_dot_suffix() -> None:
-    good = {"see task now": "task", "task,": "task", "(task).": "task", "task": "task"}
+    good = {"see T2-2.815 now": "T2-2.815", "T1-14.33,": "T1-14.33", "(T3-2.5).": "T3-2.5", "T2-7": "T2-7"}
     for text, want in good.items():
         assert h.TASK_RE.findall(text) == [want], text
-    for bad in ["P0", "P2 and P3", "priority P0.", "P2-x", "Xtask", "P2-"]:
+    for bad in ["T0", "T2 and T3", "priority T0.", "T2-x", "XT2-3", "T2-"]:
         assert h.TASK_RE.findall(bad) == [], bad
 
 
@@ -137,13 +136,13 @@ def test_flip_records_once_and_refuses_high(tmp_path: Path) -> None:
     import random
     import pytest
     arms = tmp_path / "arms.jsonl"
-    rec = h.flip("task", "low", arms, random.Random(1), "2026-01-01T00:00:00Z")
+    rec = h.flip("T9-1.1", "low", arms, random.Random(1), "2026-01-01T00:00:00Z")
     assert rec["arm"] in ("optional_steps_on", "optional_steps_off")
     assert len(arms.read_text().splitlines()) == 1
     with pytest.raises(SystemExit):
-        h.flip("task", "LOW", arms, random.Random(2), "x")
+        h.flip("T9-1.1", "LOW", arms, random.Random(2), "x")
     with pytest.raises(SystemExit):
-        h.flip("task", "HIGH", arms, random.Random(2), "x")
+        h.flip("T9-2.2", "HIGH", arms, random.Random(2), "x")
     assert len(arms.read_text().splitlines()) == 1
 
 
@@ -314,7 +313,7 @@ def test_assign_day_is_seeded_dry_by_default_and_commits_once(tmp_path: Path) ->
     import json
     import pytest
     arms = tmp_path / "arms.jsonl"
-    arms.write_text(json.dumps({"task_id": "task", "arm": "optional_steps_on"}) + "\n")   # pre-existing history
+    arms.write_text(json.dumps({"task_id": "T1-1.1", "arm": "optional_steps_on"}) + "\n")   # pre-existing history
     before = arms.read_text()
     with pytest.raises(SystemExit):                                  # no seed: a dry run never creates one
         h.assign_day(arms, "2026-11-14", "t", commit=False)
@@ -340,27 +339,27 @@ def test_flip_refuses_a_task_named_earlier_unless_allowed(tmp_path: Path) -> Non
     root = tmp_path / "proj"
     root.mkdir()
     rows = [
-        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "please start task and also task"}},
+        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "please start T9-3.1 and also T9-3.14"}},
         {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [
-            {"type": "text", "text": "claiming task now"},
-            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "harness_log.py flip --task task"}}]}},
-        {"type": "user", "timestamp": "2026-11-14T08:01:30Z", "message": {"content": "run harness_log.py flip --task task now"}},
-        {"type": "user", "timestamp": "2026-11-14T23:00:00Z", "message": {"content": "later mention of task"}},
+            {"type": "text", "text": "claiming T9-4.2 now"},
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "harness_log.py flip --task T9-5.5"}}]}},
+        {"type": "user", "timestamp": "2026-11-14T08:01:30Z", "message": {"content": "run harness_log.py flip --task T9-6.6 now"}},
+        {"type": "user", "timestamp": "2026-11-14T23:00:00Z", "message": {"content": "later mention of T9-7.7"}},
     ]
     (root / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     arms = tmp_path / "arms.jsonl"
     now = "2026-11-14T12:00:00Z"
     with pytest.raises(SystemExit, match="named in 1 transcript"):
-        h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # exact id; task is a different id
+        h.flip("T9-3.1", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # exact id; T9-3.14 is a different id
     assert not arms.exists()
     with pytest.raises(SystemExit):
-        h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # assistant text counts too
-    rec = h.flip("task", "LOW", arms, random.Random(1), now, root=root, allow_earlier="operator approved baseline", strict_mentions=True)
-    assert rec["allow_earlier_reason"] == "operator approved baseline" and rec["earlier_mentions"] == 1
+        h.flip("T9-4.2", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)          # assistant text counts too
+    rec = h.flip("T9-3.1", "LOW", arms, random.Random(1), now, root=root, allow_earlier="owner approved baseline", strict_mentions=True)
+    assert rec["allow_earlier_reason"] == "owner approved baseline" and rec["earlier_mentions"] == 1
     assert len(arms.read_text().splitlines()) == 1
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # own flip command is not "earlier"
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # typed flip request: skipped too
-    assert "arm" in h.flip("task", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # mentioned only AFTER the flip time
+    assert "arm" in h.flip("T9-5.5", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # own flip command is not "earlier"
+    assert "arm" in h.flip("T9-6.6", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # typed flip request: skipped too
+    assert "arm" in h.flip("T9-7.7", "LOW", arms, random.Random(1), now, root=root, strict_mentions=True)   # mentioned only AFTER the flip time
     assert "earlier_mentions" not in json.loads(arms.read_text().splitlines()[-1])
 
 
@@ -383,72 +382,72 @@ _NOW = "2026-11-14T12:00:00Z"
 def test_flip_ignores_text_and_read_mentions(tmp_path: Path) -> None:  # (a)
     import random
     rows = [
-        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at task"}},
-        {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [{"type": "text", "text": "task is next"}]}},
-        _tool_row("2026-11-14T08:02:00Z", "b", "Read", {"file_path": "/x/task.md"}),
+        {"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at T9-1.1"}},
+        {"type": "assistant", "timestamp": "2026-11-14T08:01:00Z", "message": {"id": "a", "content": [{"type": "text", "text": "T9-1.1 is next"}]}},
+        _tool_row("2026-11-14T08:02:00Z", "b", "Read", {"file_path": "/x/T9-1.1.md"}),
     ]
     root = _flip_root(tmp_path, rows)
-    assert "arm" in h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+    assert "arm" in h.flip("T9-1.1", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
 
 
 def test_flip_refuses_builder_dispatch(tmp_path: Path) -> None:  # (b)
     import random
     import pytest
-    for i, inp in enumerate([{"prompt": "Board task task — fix it", "model": "sonnet"},
-                             {"prompt": "Board task task — fix it", "subagent_type": "worktree-builder"}]):
+    for i, inp in enumerate([{"prompt": "Task T9-2.2 — fix it", "model": "sonnet"},
+                             {"prompt": "Task T9-2.2 — fix it", "subagent_type": "builder"}]):
         root = _flip_root(tmp_path / f"r{i}", [_tool_row("2026-11-14T08:00:00Z", "a", "Agent", inp)])
         with pytest.raises(SystemExit, match="builder dispatch"):
-            h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+            h.flip("T9-2.2", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
 
 
 def test_flip_refuses_worktree_or_branch_creation(tmp_path: Path) -> None:  # (c)
     import random
     import pytest
-    cmds = ["git worktree add ../w/p9-3-3 -b p9-3-3 origin/main  # task", "bash wt.sh x task", "git checkout -b fix/task"]
+    cmds = ["git worktree add ../w/t9-3-3 -b t9-3-3 origin/main  # T9-3.3", "bash wt.sh x T9-3.3", "git checkout -b fix/T9-3.3"]
     for i, c in enumerate(cmds):
         root = _flip_root(tmp_path / f"r{i}", [_tool_row("2026-11-14T08:00:00Z", "a", "Bash", {"command": c})])
         with pytest.raises(SystemExit, match="worktree or branch"):
-            h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+            h.flip("T9-3.3", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
 
 
 def test_flip_refuses_pr_create(tmp_path: Path) -> None:  # (d)
     import random
     import pytest
-    root = _flip_root(tmp_path, [_tool_row("2026-11-14T08:00:00Z", "a", "Bash", {"command": "gh pr create --title 'task fix'"})])
+    root = _flip_root(tmp_path, [_tool_row("2026-11-14T08:00:00Z", "a", "Bash", {"command": "gh pr create --title 'T9-4.4 fix'"})])
     with pytest.raises(SystemExit, match="pr create"):
-        h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+        h.flip("T9-4.4", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
 
 
 def test_flip_allows_planner_dispatch_and_later_and_other_ids(tmp_path: Path) -> None:  # (e)
     import random
     rows = [
-        _tool_row("2026-11-14T08:00:00Z", "a", "Agent", {"prompt": "plan task", "model": "opus", "subagent_type": "Plan"}),
-        _tool_row("2026-11-14T08:01:00Z", "b", "Agent", {"prompt": "search task", "model": "haiku"}),
-        _tool_row("2026-11-14T08:02:00Z", "c", "Bash", {"command": "git worktree add ../w -b x  # task"}),
-        _tool_row("2026-11-14T23:00:00Z", "d", "Agent", {"prompt": "Board task task — fix it", "model": "sonnet"}),
+        _tool_row("2026-11-14T08:00:00Z", "a", "Agent", {"prompt": "plan T9-5.5", "model": "opus", "subagent_type": "Plan"}),
+        _tool_row("2026-11-14T08:01:00Z", "b", "Agent", {"prompt": "search T9-5.5", "model": "haiku"}),
+        _tool_row("2026-11-14T08:02:00Z", "c", "Bash", {"command": "git worktree add ../w -b x  # T9-5.55"}),
+        _tool_row("2026-11-14T23:00:00Z", "d", "Agent", {"prompt": "Task T9-5.5 — fix it", "model": "sonnet"}),
     ]
     root = _flip_root(tmp_path, rows)
-    assert "arm" in h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
+    assert "arm" in h.flip("T9-5.5", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root)
 
 
 def test_flip_strict_mentions_restores_old_refusal(tmp_path: Path) -> None:  # (f)
     import random
     import pytest
-    rows = [{"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at task"}}]
+    rows = [{"type": "user", "timestamp": "2026-11-14T08:00:00Z", "message": {"content": "look at T9-6.6"}}]
     root = _flip_root(tmp_path, rows)
     with pytest.raises(SystemExit, match="named in 1 transcript"):
-        h.flip("task", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root, strict_mentions=True)
+        h.flip("T9-6.6", "LOW", tmp_path / "arms.jsonl", random.Random(1), _NOW, root=root, strict_mentions=True)
 
 
 def test_flip_evidence_dedupes_and_reads_subagent_files(tmp_path: Path) -> None:
     import json
-    rows = [_tool_row("2026-11-14T08:00:00Z", "m1", "Bash", {"command": "gh pr create task"}, tid="t1"),
-            _tool_row("2026-11-14T08:00:01Z", "m1", "Bash", {"command": "gh pr create task"}, tid="t1")]
+    rows = [_tool_row("2026-11-14T08:00:00Z", "m1", "Bash", {"command": "gh pr create T9-7.7"}, tid="t1"),
+            _tool_row("2026-11-14T08:00:01Z", "m1", "Bash", {"command": "gh pr create T9-7.7"}, tid="t1")]
     root = _flip_root(tmp_path, rows)
     sub = root / "s" / "subagents"
     sub.mkdir(parents=True)
-    (sub / "agent-1.jsonl").write_text(json.dumps(_tool_row("2026-11-14T08:05:00Z", "m2", "Bash", {"command": "git checkout -b task"})) + "\n")
-    found = h.work_started_evidence(root, "task", _NOW)
+    (sub / "agent-1.jsonl").write_text(json.dumps(_tool_row("2026-11-14T08:05:00Z", "m2", "Bash", {"command": "git checkout -b T9-7.7"})) + "\n")
+    found = h.work_started_evidence(root, "T9-7.7", _NOW)
     assert sorted(k for k, _ in found) == ["pr create", "worktree or branch"]
 
 
@@ -458,46 +457,46 @@ def _found(tmp_path: Path, name: str, inp: dict[str, object], task: str) -> list
 
 
 def test_evidence_ignores_command_words_inside_a_heredoc(tmp_path: Path) -> None:
-    cmd = "tools/dev/note.sh task x <<'TEXT'\nran gh pr create and git worktree add for task\nTEXT\n"
-    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
-    cmd2 = "cat <<EOF\ngit checkout -b task\nEOF\necho done"
-    assert _found(tmp_path / "x", "Bash", {"command": cmd2}, "task") == []
-    cmd3 = "note.sh task --note 'then gh pr create for task'"
-    assert _found(tmp_path / "y", "Bash", {"command": cmd3}, "task") == []
+    cmd = "tools/dev/note.sh T9-8.1 x <<'TEXT'\nran gh pr create and git worktree add for T9-8.1\nTEXT\n"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "T9-8.1") == []
+    cmd2 = "cat <<EOF\ngit checkout -b T9-8.1\nEOF\necho done"
+    assert _found(tmp_path / "x", "Bash", {"command": cmd2}, "T9-8.1") == []
+    cmd3 = "note.sh T9-8.1 --note 'then gh pr create for T9-8.1'"
+    assert _found(tmp_path / "y", "Bash", {"command": cmd3}, "T9-8.1") == []
 
 
 def test_evidence_needs_command_and_id_on_the_same_line(tmp_path: Path) -> None:
-    cmd = "echo task\ngit worktree add ../x -b other"
-    assert _found(tmp_path, "Bash", {"command": cmd}, "task") == []
-    cmd2 = "echo hi\ncd r && git worktree add ../x -b p9-8-2-fix origin/develop"
-    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": cmd2}, "task")] == ["worktree or branch"]
+    cmd = "echo T9-8.2\ngit worktree add ../x -b other"
+    assert _found(tmp_path, "Bash", {"command": cmd}, "T9-8.2") == []
+    cmd2 = "echo hi\ncd r && git worktree add ../x -b t9-8-2-fix origin/develop"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": cmd2}, "T9-8.2")] == ["worktree or branch"]
 
 
 def test_evidence_search_agent_listing_ids_is_not_a_builder(tmp_path: Path) -> None:
-    inp = {"prompt": "check task, task and task against code", "model": "sonnet"}
-    assert _found(tmp_path, "Agent", inp, "task") == []
+    inp = {"prompt": "check T9-8.3, T9-8.4 and T9-8.5 against code", "model": "sonnet"}
+    assert _found(tmp_path, "Agent", inp, "T9-8.3") == []
 
 
 def test_evidence_status_line_listing_ids_does_not_count(tmp_path: Path) -> None:
-    assert _found(tmp_path, "Bash", {"command": "echo 'open: task task, then wt.sh later'"}, "task") == []
+    assert _found(tmp_path, "Bash", {"command": "echo 'open: T9-8.6 T9-8.7, then wt.sh later'"}, "T9-8.6") == []
 
 
 def test_evidence_real_builder_brief_counts(tmp_path: Path) -> None:
-    inp = {"prompt": "Board task task — fix the thing\nalso see task", "model": "sonnet"}
-    assert [k for k, _ in _found(tmp_path, "Agent", inp, "task")] == ["builder dispatch"]
-    assert _found(tmp_path / "x", "Agent", inp, "task") == []
+    inp = {"prompt": "Task T9-8.8 — fix the thing\nalso see T9-8.9", "model": "sonnet"}
+    assert [k for k, _ in _found(tmp_path, "Agent", inp, "T9-8.8")] == ["builder dispatch"]
+    assert _found(tmp_path / "x", "Agent", inp, "T9-8.9") == []
 
 
 def test_evidence_flat_branch_forms_match_without_prefix_collisions(tmp_path: Path) -> None:
-    c = "git worktree add ../x -b p2581downloadmodel origin/develop"
-    assert [k for k, _ in _found(tmp_path, "Bash", {"command": c}, "task")] == ["worktree or branch"]
-    c2 = "git checkout -b p3-2-16"
-    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": c2}, "task")] == ["worktree or branch"]
-    assert _found(tmp_path / "y", "Bash", {"command": "git checkout -b p3216x"}, "task") == []
-    assert _found(tmp_path / "z", "Bash", {"command": "git checkout -b p3-2-160"}, "task") == []
-    assert _found(tmp_path / "w", "Bash", {"command": "git checkout -b p3216"}, "task") == []
+    c = "git worktree add ../x -b t2581downloadmodel origin/develop"
+    assert [k for k, _ in _found(tmp_path, "Bash", {"command": c}, "T2-2.581")] == ["worktree or branch"]
+    c2 = "git checkout -b t3-2-16"
+    assert [k for k, _ in _found(tmp_path / "x", "Bash", {"command": c2}, "T3-2.16")] == ["worktree or branch"]
+    assert _found(tmp_path / "y", "Bash", {"command": "git checkout -b t3216x"}, "T3-2.160") == []
+    assert _found(tmp_path / "z", "Bash", {"command": "git checkout -b t3-2-160"}, "T3-2.16") == []
+    assert _found(tmp_path / "w", "Bash", {"command": "git checkout -b t3216"}, "T3-2.160") == []
 
 
 def test_evidence_short_flat_form_needs_a_branch_word(tmp_path: Path) -> None:
-    c = "product=$PWD/../p316.json git push\ngh pr create --body-file p316-pr.md --title x"
-    assert _found(tmp_path, "Bash", {"command": c}, "task") == []
+    c = "VAR=$PWD/../t316.json git push\ngh pr create --body-file t316-pr.md --title x"
+    assert _found(tmp_path, "Bash", {"command": c}, "T3-2.16") == []

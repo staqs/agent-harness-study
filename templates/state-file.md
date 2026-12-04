@@ -1,11 +1,11 @@
 # State file: <task id>
 
-How to fill: copy this file to `tracker/state/<task>.md` in the product workspace when you claim the task. Fill the header at once. Add a fact only after you check it. Update the file when a decision or failure happens, not at the end.
+How to fill: copy this file to `state/<task>.md` in your workspace when you claim the task. Fill the header at once. Add a fact only after you check it. Update the file when a decision or failure happens, not at the end.
 When to delete: delete the file when the task closes. The event log keeps the counts. Do not keep the file as history.
 
 ## Header
 - Task:
-- Board line (quote the phrase that defines the target):
+- Task line (quote the phrase that defines the target):
 - Plan file:
 - Branch / PR:
 

@@ -7,7 +7,7 @@ Questions answered, for n tasks per arm and a wasted-dispatch count per task (0 
   3. The one-sided 95% upper bound on the rate after 0 events in n tasks ("no harm" bound).
   4. The stop rule "after 10 per arm, one arm has 2 or more MORE wasted dispatches":
      how often it fires with NO true difference, and with a real one.
-Usage: python3 tools/sample_size.py [n_per_arm]
+Usage: harness-study sample-size [n_per_arm]
 """
 from __future__ import annotations
 
@@ -59,8 +59,9 @@ def stop_rule(n: int, p0: float, p1: float, margin: int = 2) -> float:
     return sum(f0[a] * f1[b] for a in range(n + 1) for b in range(n + 1) if abs(a - b) >= margin)
 
 
-def main() -> None:
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    n = int(args[0]) if args else 20
     print(f"n per arm = {n}; two-sided Fisher exact, alpha 0.05, power target 0.80")
     print("baseline rate -> smallest absolute drop with 80% power (rate in arm ON)")
     for p0 in (0.10, 0.20, 0.30, 0.40, 0.50):
@@ -71,7 +72,8 @@ def main() -> None:
     print("stop rule at 10 per arm (a gap of 2 or more wasted dispatches either way)")
     for p0, p1 in ((0.2, 0.2), (0.1, 0.1), (0.3, 0.3), (0.3, 0.1), (0.4, 0.2), (0.2, 0.05)):
         print(f"  true rates OFF {p0:.2f} ON {p1:.2f}: fires {stop_rule(10, p0, p1):.2f}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

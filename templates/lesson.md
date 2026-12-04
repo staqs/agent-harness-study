@@ -26,4 +26,4 @@ When to delete: never delete a lesson by script. Only a person removes a lesson,
 - Each time a new event confirms the lesson, add 1 to `confirmed` and set `last_confirmed`.
 - When `confirmed` reaches 2 and `form` is still `note`, promote the lesson to a skill, a gate or a test. Change `form` and link the new item in `evidence`.
 - If you do not promote it, write the reason in the log. A note can be ignored. A gate cannot.
-- If code or the board contradicts the lesson, flag it for review. Do not delete it. Do not edit it to match without review.
+- If code or the task board contradicts the lesson, flag it for review. Do not delete it. Do not edit it to match without review.

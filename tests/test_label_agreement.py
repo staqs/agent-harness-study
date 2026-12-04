@@ -1,8 +1,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import label_agreement as la  # noqa: E402
+from harness_study import agreement as la  # noqa: E402
 
 
 def test_kappa_identical_opposite_and_chance() -> None:

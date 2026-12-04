@@ -1,8 +1,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import label_messages as lm  # noqa: E402
+from harness_study import labeling as lm  # noqa: E402
 
 SAMPLE = """# header line
 # another
@@ -33,7 +32,7 @@ def test_normalise_maps_replies_and_flags_garbage() -> None:
 
 
 def test_final_label_reads_only_the_last_label_line() -> None:
-    reply = "The operator repeats an earlier request, so it is not a question.\nLabel: correction"
+    reply = "The owner repeats an earlier request, so it is not a question.\nLabel: correction"
     assert lm.final_label(reply, cot=True) == "correction"
     assert lm.final_label("Reasoning mentions question and task_request but gives no label line", cot=True) == "unparsed"
     assert lm.final_label("question", cot=False) == "question"

@@ -1,3 +1,0 @@
-# Templates
-
-This folder holds three plain Markdown templates: `state-file.md` (the per-task working memory, with the failure notes and the re-verify checklist), `lesson.md` (a memory file with evidence, a confirmed count and the promotion rule) and `brief-addendum.md` (six lines to append to every builder or planner brief). The optional arms, assigned by coin flip on LOW and MEDIUM tasks only, are the state file, the failure notes inside it, and the short-reply rule (addendum lines 4 and 5). The re-verify checklist and the test constraints (addendum lines 1 to 3, and 6) are NOT randomized: they apply to every task. HIGH tasks always get the full process.

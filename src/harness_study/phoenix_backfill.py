@@ -55,14 +55,14 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 DEFAULT_ROOT = Path.home() / "Documents/agent-logs/claude-transcripts"
-LIVE_ROOT = Path.home() / ".claude/projects/-YOUR-PROJECT-SLUG"
+LIVE_ROOT = Path.home() / ".claude/projects"
 DEFAULT_ENDPOINT = "http://127.0.0.1:6016/v1/traces"
 TEXT_DIR = Path.home() / "Documents/agent-logs/text"
 IMAGE_DIR = Path.home() / "Documents/agent-logs/images"
 DEFAULT_STATE = Path.home() / "Documents/agent-logs/backfill-state.json"
 PROJECT = "claude-backfill"
-# Same regex as TASK_RE in tools/harness_log.py (copied, not imported; the plan asks for this form).
-TASK_RE = re.compile(r"(?<![A-Za-z0-9])P\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
+# Same regex as TASK_RE in log.py (copied, not imported).
+TASK_RE = re.compile(r"(?<![A-Za-z0-9])T\d+(?:-\d+(?:\.\d+)*|\.\d+(?:\.\d+)*)")
 MAX_CALL_GAP_NS = 600 * 10**9
 MAX_MSGS = 40  # cap on flattened input messages and tool calls per span (OTel attribute limits)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -128,7 +128,7 @@ class Stats:
     images_bad: int = 0
     largest_cut: int = 0
     shortened: int = 0
-    midturn: int = 0  # operator messages sent while the model was working (queued_command prompt), emitted as turns
+    midturn: int = 0  # owner messages sent while the model was working (queued_command prompt), emitted as turns
     notices: int = 0  # background agent results (queued_command task-notification)
     attach: Counter[str] = field(default_factory=Counter)  # attachment records by type (all kept, as system input)
     skipped: Counter[str] = field(default_factory=Counter)  # record or block types we do not turn into spans
@@ -626,7 +626,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
             if label == "queued_command":
                 body = as_str(a.get("prompt"))
                 if a.get("commandMode") == "prompt":
-                    # the operator (or a peer agent) wrote this while the model was working; there is no user
+                    # the owner (or a peer agent) wrote this while the model was working; there is no user
                     # record for it (checked 2026-11-14: 788 records, 0 duplicated as user records)
                     stats.midturn += 1
                     t = clip(cfg, stats, body, w(f"{uid}-prompt"))
@@ -743,7 +743,7 @@ def parse_session(path: Path, session_id: str, cfg: Cfg, stats: Stats) -> Parsed
         for m in t.msgs:
             nxt = m.last_pos + 1
             # a model call ends at the next record, except when that record is the next typed prompt
-            # (the gap before it is the operator's idle time, not model time)
+            # (the gap before it is the owner's idle time, not model time)
             # and a gap over MAX_CALL_GAP_NS is idle time (a resumed session), not model time
             idle = nxt < len(stamps) and stamps[nxt] - m.last_ts > MAX_CALL_GAP_NS
             m.end = m.last_ts if nxt >= len(stamps) or nxt in turn_starts or idle else stamps[nxt]
@@ -1278,7 +1278,7 @@ def run_round(a: argparse.Namespace, cfg: Cfg, files: dict[str, object], task_ma
         jobs = jobs[: a.limit]
     now_ns = time.time_ns()
     for job in jobs:
-        if shutil.disk_usage(Path.home()).free < MIN_FREE_BYTES:  # the only stop rule (operator 2026-11-14)
+        if shutil.disk_usage(Path.home()).free < MIN_FREE_BYTES:  # the only stop rule (owner 2026-11-14)
             print(f"STOP: free disk is below {MIN_FREE_BYTES // 2**30} GiB; rerun later, progress is saved")
             break
         rec = as_dict(files.get(job.rel))

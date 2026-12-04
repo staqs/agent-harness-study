@@ -1,6 +1,6 @@
 {"type": "assistant", "uuid": "a", "timestamp": "2026-11-12T10:00:00Z", "gitBranch": "b1", "message": {"id": "m1", "model": "modelA", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 1}, "content": [{"type": "tool_use", "id": "t1", "name": "Agent"}]}}
 {"type": "assistant", "uuid": "b", "timestamp": "2026-11-12T10:00:01Z", "gitBranch": "b1", "message": {"id": "m1", "model": "modelA", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 1}, "content": [{"type": "tool_use", "id": "t1", "name": "Agent"}]}}
 {"type": "assistant", "uuid": "c", "timestamp": "2026-11-12T10:01:00Z", "message": {"id": "m2", "model": "modelB", "usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}, "content": [{"type": "tool_use", "id": "t2", "name": "Bash"}]}}
-{"type": "user", "uuid": "d", "message": {"content": "work on task and P9"}}
-{"type": "user", "uuid": "e", "isMeta": true, "message": {"content": "task"}}
-{"type": "user", "uuid": "f", "message": {"content": [{"type": "tool_result", "content": "task"}, {"type": "text", "text": "also task"}]}}
+{"type": "user", "uuid": "d", "message": {"content": "work on T2-2.815 and T9"}}
+{"type": "user", "uuid": "e", "isMeta": true, "message": {"content": "T3-1"}}
+{"type": "user", "uuid": "f", "message": {"content": [{"type": "tool_result", "content": "T4-4"}, {"type": "text", "text": "also T2-2.815"}]}}

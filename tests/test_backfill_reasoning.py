@@ -1,12 +1,11 @@
-"""task: reasoning text and the exact request in Phoenix spans, plus the --reconcile counts."""
+"""Reasoning text and the exact request in Phoenix spans, plus the --reconcile counts."""
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import backfill_phoenix as b  # noqa: E402
+from harness_study import phoenix_backfill as b  # noqa: E402
 
 FX = Path(__file__).resolve().parent / "fixtures" / "backfill"
 USAGE = {"input_tokens": 1, "output_tokens": 1}

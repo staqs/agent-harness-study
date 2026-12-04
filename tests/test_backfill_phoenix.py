@@ -1,9 +1,8 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import backfill_phoenix as b  # noqa: E402
-import harness_log as h  # noqa: E402
+from harness_study import phoenix_backfill as b  # noqa: E402
+from harness_study import log as h  # noqa: E402
 
 FX = Path(__file__).resolve().parent / "fixtures" / "backfill"
 CFG = b.Cfg()
@@ -99,10 +98,10 @@ def test_times_never_inverted_and_parents_valid() -> None:
 def test_task_named_and_carried() -> None:
     plans, _, tm = plan_main()
     turns = [p for p in plans if p.name == "interaction"]
-    assert turns[0].attrs["task.id"] == "task" and turns[0].attrs["task.id.source"] == "named"
-    assert turns[1].attrs["task.id"] == "task" and turns[1].attrs["task.id.source"] == "carried"
-    assert next(p for p in plans if p.name == "tool Read").attrs["task.id"] == "task"
-    assert tm == {"toolu_AG": "task"}
+    assert turns[0].attrs["task.id"] == "T2-2.815" and turns[0].attrs["task.id.source"] == "named"
+    assert turns[1].attrs["task.id"] == "T2-2.815" and turns[1].attrs["task.id.source"] == "carried"
+    assert next(p for p in plans if p.name == "tool Read").attrs["task.id"] == "T2-2.815"
+    assert tm == {"toolu_AG": "T2-2.815"}
 
 
 def test_subagent_trace_inherits_task() -> None:
@@ -114,7 +113,7 @@ def test_subagent_trace_inherits_task() -> None:
     root = plans[0]
     assert root.name == "subagent Explore abc123" and root.attrs["openinference.span.kind"] == "AGENT"
     assert root.attrs["parent.tool_use_id"] == "toolu_AG" and root.attrs["parent.session.id"] == "sess-1"
-    assert root.attrs["task.id"] == "task" and root.attrs["task.id.source"] == "inherited"
+    assert root.attrs["task.id"] == "T2-2.815" and root.attrs["task.id.source"] == "inherited"
     assert len(plans) == 3
     turn = plans[1]
     assert turn.attrs["task.id.source"] == "inherited"
@@ -323,11 +322,11 @@ def attach_session(tmp_path: Path) -> Path:
     def asst(ts: str, mid: str) -> dict[str, object]:
         return {"type": "assistant", "timestamp": ts, "message": {"id": mid, "model": "m", "usage": {}, "content": [{"type": "text", "text": "r"}]}}
     rows = [
-        {"type": "user", "timestamp": "2026-11-01T10:00:00.000Z", "uuid": "u0", "message": {"role": "user", "content": "first task"}},
+        {"type": "user", "timestamp": "2026-11-01T10:00:00.000Z", "uuid": "u0", "message": {"role": "user", "content": "first T2-2.9"}},
         att("2026-11-01T10:00:01.000Z", "a1", {"type": "session_context", "context": "line one\nreach me at someone" + "@example.com\nmore"}),
         att("2026-11-01T10:00:01.500Z", "a2", {"type": "file", "filename": "f", "content": "file content"}),
         asst("2026-11-01T10:00:02.000Z", "m1"),
-        att("2026-11-01T10:00:03.000Z", "q1", {"type": "queued_command", "commandMode": "prompt", "prompt": "operator mid-turn task", "origin": {"kind": "human"}}),
+        att("2026-11-01T10:00:03.000Z", "q1", {"type": "queued_command", "commandMode": "prompt", "prompt": "owner mid-turn T2-2.10", "origin": {"kind": "human"}}),
         att("2026-11-01T10:00:03.500Z", "q2", {"type": "queued_command", "commandMode": "task-notification", "prompt": "agent finished"}),
         asst("2026-11-01T10:00:04.000Z", "m2"),
     ]
@@ -343,7 +342,7 @@ def test_attachment_classes_midturn_and_email(tmp_path: Path) -> None:
     plans = b.build_plan(b.Job(f, "att.jsonl", "att", False), cfg, st, {})
     turns = [p for p in plans if p.name == "interaction"]
     assert len(turns) == 2 and st.midturn == 1 and st.notices == 1  # the mid-turn message is its own turn
-    assert turns[1].attrs["input.value"] == "operator mid-turn task" and turns[1].attrs["task.id"] == "task"
+    assert turns[1].attrs["input.value"] == "owner mid-turn T2-2.10" and turns[1].attrs["task.id"] == "T2-2.10"
     llm1, llm2 = [p for p in plans if p.name == "llm_request"]
     ctx = str(llm1.attrs["llm.input_messages.1.message.content"])
     assert llm1.attrs["llm.input_messages.1.message.role"] == "system" and ctx.startswith("[system_injected · attachment:session_context] line one")
@@ -352,7 +351,7 @@ def test_attachment_classes_midturn_and_email(tmp_path: Path) -> None:
     assert "[masked:email]" in saved and "more" in saved  # full text kept in the file
     assert llm1.attrs["llm.input_messages.2.message.role"] == "tool" and "tool_hook · attachment:file" in str(llm1.attrs["llm.input_messages.2.message.content"])
     in2 = str(llm2.attrs["input.value"])
-    assert "[typed (while the model worked)] operator mid-turn" in in2 and "[agent_result] agent finished" in in2
+    assert "[typed (while the model worked)] owner mid-turn" in in2 and "[agent_result] agent finished" in in2
     assert st.attach["queued_command|conversation"] == 2 and st.attach["session_context|system_injected"] == 1
     assert st.attach["file|tool_hook"] == 1
 
