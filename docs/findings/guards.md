@@ -67,3 +67,10 @@ The idle guard is a Stop hook that blocks a turn from ending while work is open 
 - **How measured.** A builder report and the study log.
 - **Status.** CHECKED.
 - **For a harness builder.** When a contract change merges first, dispatch the dependent regeneration in the same step. A cross-repo plan should list both halves and the order.
+
+## F47. A scrub must keep identity
+
+- **Number.** A scrub that replaced every task id with one word broke 8 of 232 tests, because different ids became the same string and tests such as "a new id resets the carry" failed. A scrub that maps each distinct id to its own fake id of the same shape kept 231 of 232 passing. The last failure was a test tied to a personal workspace mapping.
+- **How measured.** Test runs on the original, the first scrub and the second scrub, 2026-12-03.
+- **Status.** CHECKED.
+- **For a harness builder.** A scrub must keep identity (same input gives the same output, different input gives different output) and shape, or it changes the behaviour it hides. Run the original tests on the scrubbed copy and attribute each failure to the scrub or to the original.

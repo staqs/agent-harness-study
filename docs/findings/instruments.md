@@ -61,3 +61,10 @@ Related reading: [Code as Agent Harness](../related-work.md#code-as-agent-harnes
 - **F43, task labels.** The task-label guess was wrong for a subagent: a subagent was labelled with a task from another session's claim, source `inherited`. The version that followed measures the wrong-label rate and inherits only from an explicit `Task <ID>` line. Status CHECKED.
 
 **For a harness builder.** Open one real item in the real view before you trust the pipeline. The missing images (F42) and the empty-looking projects (F41) were found by looking, not by a count.
+
+## F46. A leak scan said "0" when it had failed
+
+- **Number.** A first scan of a companion project printed "0 files" for every pattern. The list of revisions sat in a shell variable that the shell did not split into words, so every `git grep` call failed, and the errors were hidden. A rerun with the list expanded in place found hits for personal paths and task ids in many files.
+- **How measured.** The variable run against the corrected run, 2026-12-03.
+- **Status.** CHECKED.
+- **For a harness builder.** A zero from a check is a result only after a positive control shows the check can find something. Plant one known value and run the scan on it. This repo's scan script ships with such a test (the same lesson as F36).

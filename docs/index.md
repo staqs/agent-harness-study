@@ -8,6 +8,7 @@
 | [findings/corrections](findings/corrections.md) | How often the operator had to correct the agents |
 | [findings/guards](findings/guards.md) | Hooks and gates that worked or failed, and shared state |
 | [findings/instruments](findings/instruments.md) | Where our measuring tools misled us |
+| [findings/experiment](findings/experiment.md) | What the pilot can and cannot show |
 | [experiment/design](experiment/design.md) | The question and the design |
 | [experiment/pre-registration](experiment/pre-registration.md) | Arms, scoring, stop rule, sample size |
 | [experiment/counting-rules](experiment/counting-rules.md) | Definitions and their change log |
