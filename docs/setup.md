@@ -70,7 +70,7 @@ Why one writer. The board took 99 commits in 7 days with two sessions live, edit
 
 ## 4. Limits as files, not sentences
 
-The number of builders that may run at once lives in one JSON file: `builders`, the date it was set, who set it and the operator's own words. The slots gate (on agent start) and the idle guard (on turn end) both read it. Planners, search agents and read-only reviews do not count as builders. Whether the board watcher also reads it is NOT CHECKED: a search of its source found no reference.
+The number of builders that may run at once lives in one JSON file: `builders`, the date it was set, who set it and the operator's own words. The slots gate (on agent start) and the idle guard (on turn end) both read it. Planners, search agents and read-only reviews do not count as builders. The board watcher also reads it (CHECKED in its source).
 
 The limit existed as a file because the rule had been rewritten six times in prose ([corrections](findings/corrections.md), F16), and the instruction file kept showing an old table. A file has one owner and one value.
 
@@ -127,4 +127,4 @@ Whether the results hold for a team, for another language, for another model fam
 
 ## Sources not read
 
-Not checked for this page: the exact text of the file-length gate, the pre-push gate list beyond what the board tool documents.
+Not checked for this page: the exact text of the file-length gate, the pre-push gate list beyond what the board tool documents. The author's own check of the board watcher's source found it reads the limit file.
