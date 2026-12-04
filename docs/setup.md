@@ -97,7 +97,7 @@ Every guard has an off switch (a pause file) and fails open on error. Findings F
 - Remove finished worktrees after each merge. Each frontend worktree carries its own dependencies and builds, and they once reached about 380 GB.
 - Stop what you started. Builders stop their servers by process id, and bring down any stack they raised.
 - Never print a secret value. Never dump an environment. Refer to a secret by name or shape.
-- Deploy only with the operator's explicit consent. The protected main branch is deliberately frozen pending team testing. A pull request plus a push is the default stopping point.
+- Deploy only with the operator's explicit consent, each time. The branch that deploys is protected: agents open a pull request against a separate integration branch, and moving code to the release branch is a separate, explicit decision. A pull request plus a push is the default stopping point. In this study the protection applied to the one repo that deploys; the other repos were not frozen.
 - Never relax production code to make a test pass.
 
 ## 7. Continuity
