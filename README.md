@@ -44,6 +44,7 @@ Also: a guard that fails open without a signal looks like a working guard ([guar
 
 - [How we try to stop the agent forgetting tasks and rules](docs/not-forgetting.md)
 - [How the setup works](docs/setup.md) (the orchestrator pattern): roles, the plan-then-build loop, the one-writer task board, limits as files, hooks.
+- [Architecture](docs/architecture.md): a diagram of the parts (coordinator, workers, board, hooks, limit files, transcript pipeline) and one turn with its hooks.
 - [Related work](docs/related-work.md): which papers we read and which we only list, including Lost in the Middle.
 - [Experiment](docs/experiment/design.md): design, pre-registration, counting rules, counts so far.
 - [What we tried](docs/tried.md), [Phoenix trace review](docs/phoenix.md), [roadmap](docs/roadmap.md).

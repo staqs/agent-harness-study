@@ -3,6 +3,7 @@
 | Page | What it answers |
 |---|---|
 | [setup](setup.md) | How the workflow was run: roles, loop, one-writer board, limits, hooks, hygiene, cost causes |
+| [architecture](architecture.md) | Diagrams of the parts and of one turn with its hooks |
 | [findings/cost](findings/cost.md) | Where the money goes |
 | [findings/context-and-compaction](findings/context-and-compaction.md) | What fills a context, what a summary loses |
 | [findings/corrections](findings/corrections.md) | How often the operator had to correct the agents |
