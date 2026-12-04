@@ -16,3 +16,4 @@
 | [phoenix](phoenix.md) | Trace review with a local viewer |
 | [tried](tried.md) | What we tried and what we kept |
 | [roadmap](roadmap.md) | Not started |
+- [Background: where we started, why, what we learned, and the papers](background.md)

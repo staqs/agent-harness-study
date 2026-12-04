@@ -8,6 +8,8 @@
 
 A coordinator agent plans and dispatches many builder agents. In 30 days of real use the same things kept going wrong: costs grew with long sessions, facts were lost when a session was summarised, the operator had to repeat corrections, and rules written as sentences were forgotten. We wanted to know why, and what actually fixes it.
 
+**The full story:** [where we started, why, what we learned, and the papers behind each step](docs/background.md).
+
 ## What we are trying to find out
 
 | # | Question | How we test it | Status |
