@@ -10,14 +10,14 @@ The claim is narrow on purpose. We do not test whether "reflection works" in gen
 
 ## Four layers
 
-1. **Event log.** One record per task, filled by a script from transcripts, pull-request history and task-ledger notes.
+1. **Event log.** One record per task, filled by a script from transcripts, pull-request history and task-board notes.
 2. **State file per task.** A short file with the task, the plan, facts that were checked (each with a command, a commit and a date), decisions, open questions and at most 3 failure notes. It is deleted when the task closes. The log keeps the counts. See `templates/state-file.md`.
 3. **Lessons with evidence.** Memory files get `pinned`, `confirmed` (a count), `last_confirmed`, `scope` and an evidence link. A lesson confirmed twice must be promoted to a skill, a gate or a test, or the log records why not. See `templates/lesson.md`.
 4. **Reports.** Per-day counts exist. A per-arm report is not built.
 
 ## How tasks are assigned
 
-- Baseline first: count past work from transcripts, pull requests and ledger notes. Write the counting rules before counting.
+- Baseline first: count past work from transcripts, pull requests and board notes. Write the counting rules before counting.
 - A coin flip decides the optional steps (state file, failure notes, short-reply rule). Builder-side steps are flipped per task. Coordinator-side steps are assigned per day.
 - Only low and medium risk tasks are flipped. High risk tasks always get the full process.
 - Never randomized: gates, strong-model review of high risk work, no deploy without consent, the plan check before a dispatch.
@@ -29,7 +29,7 @@ We sort memory by content, following a lecture slide on memory types (the slide 
 
 | Type | What we have | In this design |
 |---|---|---|
-| Episodic (experience) | Transcripts, pull-request history, ledger notes, the event log, failure notes | Tested: the failure-note arm |
+| Episodic (experience) | Transcripts, pull-request history, board notes, the event log, failure notes | Tested: the failure-note arm |
 | Semantic (knowledge) | The instruction file, memory files, the architecture notes | Partly tested: the lessons layer |
 | Procedural (skills) | Skills, gates, commands, scripts | Not tested yet. This is the gap. |
 

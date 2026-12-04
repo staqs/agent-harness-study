@@ -17,7 +17,7 @@ Also: a guard that fails open without a signal looks like a working guard ([guar
 
 ## Read next
 
-- [How the setup works](docs/setup.md): roles, the plan-then-build loop, the one-writer task ledger, limits as files, hooks.
+- [How the setup works](docs/setup.md): roles, the plan-then-build loop, the one-writer task board, limits as files, hooks.
 - [Related work](docs/related-work.md): which papers we read and which we only list, including Lost in the Middle.
 - [Experiment](docs/experiment/design.md): design, pre-registration, counting rules, counts so far.
 - [What we tried](docs/tried.md), [Phoenix trace review](docs/phoenix.md), [roadmap](docs/roadmap.md).

@@ -2,7 +2,7 @@
 
 | Page | What it answers |
 |---|---|
-| [setup](setup.md) | How the workflow was run: roles, loop, one-writer ledger, limits, hooks, hygiene, cost causes |
+| [setup](setup.md) | How the workflow was run: roles, loop, one-writer board, limits, hooks, hygiene, cost causes |
 | [findings/cost](findings/cost.md) | Where the money goes |
 | [findings/context-and-compaction](findings/context-and-compaction.md) | What fills a context, what a summary loses |
 | [findings/corrections](findings/corrections.md) | How often the operator had to correct the agents |

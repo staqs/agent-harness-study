@@ -8,7 +8,7 @@ Result key: KEPT, DROPPED, PARTIAL, OPEN. Dates 2026-11 unless stated.
 | Adopt a Reflexion-style design as is | DROPPED | Old paper, simulated benchmarks; used for questions only | [design](experiment/design.md) |
 | Build a RAG index over the code | DROPPED | Upkeep cost; stale hits look confident | [design](experiment/design.md) |
 | Memory sentences to stop repeated corrections | DROPPED as the only fix | 38 repeats after the memory existed | F14 |
-| Task ledger printed on every message by a hook | KEPT | Status questions answered from a file, not memory | F15 |
+| Task board printed on every message by a hook | KEPT | Status questions answered from a file, not memory | F15 |
 | One file for the builder limit, read by hook and watcher | KEPT | The rule had been rewritten six times in prose | F16 |
 | Stop guard against idle turns | PARTIAL | Worked as a nudge; failed open silently at its cap; cannot tell idle from "no eligible task" | F30, F44 |
 | Brief lint (required lines per task kind) | PARTIAL | Warns, does not block; checks lines exist, not that they are honest | brief lint |
